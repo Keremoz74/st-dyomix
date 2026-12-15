@@ -690,3 +690,9 @@ button.hdr-icon:hover { filter: brightness(1.3); }
 .st-direct { background: linear-gradient(180deg, #5a4a26, #4a3c1e) !important; border-color: #8a6f33 !important; }
 .st-sur { display: block; width: 62px; height: 62px; margin: 2px auto 4px; border-radius: 50%; border: 1px solid #0b0c0e; cursor: crosshair; box-shadow: inset 0 1px 5px rgba(0,0,0,.7); }
 .sur-big { display: block; width: 100%; height: 280px; border-radius: 10px; touch-action: none; cursor: crosshair; }
+
+/* USB mixer window */
+.usb-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.usb-badge { background: #2563eb33; color: #93c5fd; border: 1px solid #2563eb66; border-radius: 4px; padding: 1px 6px; font-size: 11px; font-weight: 600; }
+.usb-meters { width: 100%; display: block; border-radius: 6px; cursor: pointer; }
+.usb-log { max-height: 50vh; overflow: auto; font: 11px/1.4 ui-monospace, monospace; background: #111317; color: #cbd5e1; padding: 8px; border-radius: 6px; white-space: pre-wrap; margin: 0; }

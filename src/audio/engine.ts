@@ -1,4 +1,5 @@
 // Web Audio engine: per-track channel strips, lookahead scheduler with cycle, metronome, meters, recording, bounce.
+import { usbInfo, usbRecStart, usbRecMark, usbRecStop, usbReadChannel } from './usb';
 import { Store, Track, Region, Insert, dbToGain } from '../model';
 import { PLUGINS, PluginInstance } from './plugins';
 import { INSTRUMENTS, Voice } from './instruments';
@@ -86,6 +87,8 @@ export class Engine {
   /** Inputs the current audio interface offers (known once the input has been opened). */
   inputChannels = 2;
   inputLabel = '';
+  /** USB mixer recording in progress (Android USB driver). */
+  private usbRec: { tm: number; mark: number } | null = null;
   // output stage: master (2, 6 or 8 channels) and direct outputs → one merger → the device
   private outMerger: ChannelMergerNode | null = null;
   private outSig = '';
@@ -612,6 +615,8 @@ export class Engine {
     const want = this.store.project.tracks.filter(t => t.monitor && t.kind === 'audio');
     for (const [id, g] of this.monGains) if (!want.some(t => t.id === id)) { g.disconnect(); this.monGains.delete(id); }
     if (!want.length) return null;
+    // a USB mixer monitors its own inputs (no round trip through the tablet = no latency)
+    if (usbInfo()) return null;
     let mic: MediaStream;
     try { mic = await this.getMic(); } catch { for (const t of want) t.monitor = false; this.store.emit('structure'); return this.micError(); }
     if (!this.monSrc || this.monSrc.mediaStream !== mic) {
@@ -690,6 +695,7 @@ export class Engine {
       store.emit('transport');
       return null;
     }
+    if (usbInfo()) return this.startUsbRecording(track, start);
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') return 'Recording is not supported in this browser.';
     let mic: MediaStream;
     try { mic = await this.getMic(); } catch { return this.micError(); }
@@ -733,8 +739,56 @@ export class Engine {
   private stopRecording() {
     this.store.ui.recording = false;
     if (this.midiRec) { this.finishMidiRecording(); return; }
+    if (this.usbRec) { this.finishUsbRecording(); return; }
     if (this.recNode) this.recNode.node.port.postMessage('stop');
     else if (this.recorder && this.recorder.state !== 'inactive') this.recorder.stop();
+  }
+
+  /** Every armed audio track records from its channel of the USB mixer (the driver writes all channels to disk). */
+  private async startUsbRecording(track: Track, start: number): Promise<string | null> {
+    const store = this.store, ui = store.ui, c = ui.cycle, info = usbInfo()!;
+    this.inputChannels = info.inputs;
+    if (!track.armed) { track.armed = true; store.emit('structure'); }
+    const armed = store.project.tracks.filter(t => t.armed && t.kind === 'audio');
+    this.recTrackIds = armed.length ? armed.map(t => t.id) : [track.id];
+    this.recTrackId = track.id;
+    try { await usbRecStart(this.ctx.sampleRate); }
+    catch (e) { return `USB mixer: ${(e as Error)?.message ?? e}`; }
+    ui.recording = true;
+    this.recStartBeat = start;
+    this.recCycle = c.on ? { ...c } : null;
+    await this.play(start, ui.countIn);
+    const tm = this.ctx.currentTime;
+    this.usbRec = { tm, mark: await usbRecMark() };
+    store.emit('transport');
+    return null;
+  }
+
+  private async finishUsbRecording() {
+    const store = this.store, rec = this.usbRec!; this.usbRec = null;
+    let take;
+    try { take = await usbRecStop(); }
+    catch (e) { window.dispatchEvent(new CustomEvent('daw-toast', { detail: `USB recording failed: ${(e as Error)?.message ?? e}` })); return; }
+    if (!take.frames) { window.dispatchEvent(new CustomEvent('daw-toast', { detail: 'Nothing was recorded from the USB mixer (see Settings › Audio › USB Log)' })); return; }
+    const sr = take.rate, len = take.frames, dur = len / sr;
+    const auto = (this.ctx.baseLatency || 0) + ((this.ctx as any).outputLatency || 0);
+    // the stream frame at "mark" was received at ctx time tm; the song started at playT0
+    const latency = Math.max(0, Math.min(dur * 0.9, take.mark / sr + (this.playT0 - rec.tm) + auto + store.ui.latencyMs / 1000));
+    const cache = new Map<number, Float32Array>();
+    const chan = async (c: number) => { const k = Math.min(c, take.channels - 1); if (!cache.has(k)) cache.set(k, await usbReadChannel(k, len)); return cache.get(k)!; };
+    store.checkpoint();
+    const made: Region[] = [];
+    for (const id of this.recTrackIds) {
+      const t = store.track(id); if (!t) continue;
+      const use = this.inputChans(t).filter(c => c != null) as number[];
+      const buf = this.ctx.createBuffer(use.length, len, sr);
+      for (let i = 0; i < use.length; i++) buf.copyToChannel(await chan(use[i]) as Float32Array<ArrayBuffer>, i);
+      const r = placeRecording(store, t.id, store.addBuffer(buf), dur, latency, this.recStartBeat, this.recCycle, this.recPunch);
+      if (r) made.push(r);
+    }
+    store.ui.selectedRegionIds = new Set(made.map(r => r.id));
+    store.emit('structure');
+    window.dispatchEvent(new CustomEvent('daw-toast', { detail: `USB: recorded ${made.length} track${made.length === 1 ? '' : 's'}${take.errors ? ` (${take.errors} USB packet errors)` : ''}` }));
   }
 
   private async finishRecording() {

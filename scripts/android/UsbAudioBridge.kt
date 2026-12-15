@@ -1,0 +1,140 @@
+package __PKG__
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbManager
+import android.os.Build
+import android.util.Base64
+import android.webkit.JavascriptInterface
+import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * USB side of the app's own USB Audio Class driver (the streaming runs in Rust, src-tauri/src/usbcore.rs).
+ * Android's audio system gives apps two channels at most; to get every channel of a digital mixer the app
+ * asks for permission to the device, opens it, claims its audio interfaces (detaching the kernel driver)
+ * and hands the file descriptor + raw descriptors to the web view (window.OzmixUsb).
+ */
+class UsbAudioBridge(private val act: MainActivity) {
+  private val mgr = act.getSystemService(Context.USB_SERVICE) as UsbManager
+  private var conn: UsbDeviceConnection? = null
+  private var dev: UsbDevice? = null
+  @Volatile private var state = "idle"
+  private val permAction = act.packageName + ".USB_PERMISSION"
+
+  private val receiver = object : BroadcastReceiver() {
+    override fun onReceive(c: Context, i: Intent) {
+      when (i.action) {
+        permAction -> {
+          val d = dev
+          if (d != null && (i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) || mgr.hasPermission(d))) doOpen(d) else state = "denied"
+        }
+        UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+          @Suppress("DEPRECATION") val d: UsbDevice? = i.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+          if (d != null && d.deviceName == dev?.deviceName) { closeConn(); state = "detached" }
+        }
+        UsbManager.ACTION_USB_DEVICE_ATTACHED -> {}
+      }
+      act.notifyJs()
+    }
+  }
+
+  init {
+    val f = IntentFilter()
+    f.addAction(permAction)
+    f.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+    f.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+    ContextCompat.registerReceiver(act, receiver, f, ContextCompat.RECEIVER_EXPORTED)
+  }
+
+  private fun isAudio(d: UsbDevice): Boolean {
+    for (k in 0 until d.interfaceCount) if (d.getInterface(k).interfaceClass == UsbConstants.USB_CLASS_AUDIO) return true
+    return false
+  }
+
+  /** Attached USB devices that have audio interfaces (JSON array). */
+  @JavascriptInterface
+  fun devices(): String {
+    val arr = JSONArray()
+    for (d in mgr.deviceList.values) {
+      if (!isAudio(d)) continue
+      val o = JSONObject()
+      o.put("name", d.deviceName)
+      o.put("product", d.productName ?: "USB audio")
+      o.put("maker", d.manufacturerName ?: "")
+      o.put("vid", d.vendorId)
+      o.put("pid", d.productId)
+      arr.put(o)
+    }
+    return arr.toString()
+  }
+
+  /** Opens a device (asks the user for permission the first time). Returns the state. */
+  @JavascriptInterface
+  fun open(name: String): String {
+    val d = mgr.deviceList[name] ?: mgr.deviceList.values.firstOrNull { isAudio(it) } ?: return "none"
+    dev = d
+    if (mgr.hasPermission(d)) {
+      doOpen(d)
+    } else {
+      state = "asking"
+      val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+      val pi = PendingIntent.getBroadcast(act, 0, Intent(permAction).setPackage(act.packageName), flags)
+      act.runOnUiThread { mgr.requestPermission(d, pi) }
+    }
+    return state
+  }
+
+  private fun doOpen(d: UsbDevice) {
+    try {
+      closeConn()
+      val c = mgr.openDevice(d)
+      if (c == null) { state = "error: Android could not open the device"; return }
+      val claimed = HashSet<Int>()
+      var ok = true
+      for (k in 0 until d.interfaceCount) {
+        val f = d.getInterface(k)
+        if (f.interfaceClass == UsbConstants.USB_CLASS_AUDIO && claimed.add(f.id)) ok = c.claimInterface(f, true) && ok
+      }
+      conn = c
+      state = if (ok) "open" else "open-partial"
+    } catch (e: Exception) {
+      state = "error: " + e.message
+    }
+  }
+
+  /** State, file descriptor and raw descriptors of the open device (JSON). */
+  @JavascriptInterface
+  fun status(): String {
+    val o = JSONObject()
+    o.put("state", state)
+    o.put("cache", act.cacheDir.absolutePath)
+    o.put("sdk", Build.VERSION.SDK_INT)
+    o.put("model", Build.MANUFACTURER + " " + Build.MODEL)
+    val c = conn
+    val d = dev
+    if (c != null && d != null && state.startsWith("open")) {
+      o.put("fd", c.fileDescriptor)
+      o.put("desc", Base64.encodeToString(c.rawDescriptors, Base64.NO_WRAP))
+      o.put("product", d.productName ?: "USB audio")
+      o.put("maker", d.manufacturerName ?: "")
+      o.put("name", d.deviceName)
+    }
+    return o.toString()
+  }
+
+  @JavascriptInterface
+  fun close() { closeConn(); state = "idle" }
+
+  private fun closeConn() {
+    try { conn?.close() } catch (_: Exception) {}
+    conn = null
+  }
+}

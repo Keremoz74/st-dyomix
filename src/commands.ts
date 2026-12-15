@@ -126,6 +126,20 @@ export class Commands {
     catch { toast(this.engine.micError()); }
     this.store.emit('structure');
   };
+  /** One armed audio track per USB mixer channel (channels that already have an armed track are skipped). */
+  usbTracks = (): number => {
+    const n = this.engine.inputChannels, st = this.store;
+    const used = new Set(st.project.tracks.filter(t => t.kind === 'audio' && t.armed).map(t => t.input?.ch ?? 0));
+    let made = 0;
+    this.edit(() => {
+      for (let c = 0; c < n; c++) {
+        if (used.has(c)) continue;
+        const t = st.addTrack(`Ch ${c + 1}`, false);
+        t.input = { ch: c }; t.armed = true; made++;
+      }
+    });
+    return made;
+  };
   setTrackInput = (id: string, input: { ch: number; stereo?: boolean }) => {
     const t = this.store.track(id); if (!t) return;
     this.edit(() => { t.input = input; });

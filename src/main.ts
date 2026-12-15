@@ -1,4 +1,5 @@
 import { Store } from './model';
+import { autoUsb } from './ui/usbpanel';
 import { Engine } from './audio/engine';
 import { loadDemo, isOldDemo } from './audio/demo';
 import { Commands, loadPrefs } from './commands';
@@ -77,6 +78,8 @@ const keymap = new KeyMap(cmd, {
 });
 const settings = new SettingsWindow(cmd, keymap);
 cmd.openSettings = tab => settings.open(tab);
+// Android: a digital mixer plugged in over USB connects with all its channels
+autoUsb(cmd);
 applyGeneralPrefs();
 // Settings › General › Show help tags: off hides the hover tooltips
 document.addEventListener('pointerover', e => {

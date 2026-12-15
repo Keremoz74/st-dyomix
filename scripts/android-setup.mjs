@@ -1,6 +1,7 @@
 // Run after `tauri android init`: adds the permissions the DAW needs to the generated Android project.
 // (src-tauri/gen/ is generated, so this is re-applied whenever the project is re-initialised.)
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
 
 const path = 'src-tauri/gen/android/app/src/main/AndroidManifest.xml';
 if (!existsSync(path)) { console.error(`${path} not found: run "tauri android init" first`); process.exit(1); }
@@ -17,6 +18,17 @@ for (const p of perms) {
 // mic is optional hardware: don't hide the app from tablets without one
 if (!xml.includes('android.hardware.microphone')) {
   xml = xml.replace(/<application/, `<uses-feature android:name="android.hardware.microphone" android:required="false" />\n    <application`);
+}
+// USB host: the app's own USB audio driver (every channel of a digital mixer); open the app when one is plugged in
+if (!xml.includes('android.hardware.usb.host')) {
+  xml = xml.replace(/<application/, `<uses-feature android:name="android.hardware.usb.host" android:required="false" />\n    <application`);
+}
+if (!xml.includes('USB_DEVICE_ATTACHED')) {
+  xml = xml.replace(/(<activity[^>]*MainActivity[\s\S]*?>)/, `$1
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" android:resource="@xml/usb_audio_filter" />`);
 }
 // tablets: allow split screen / free-form windows
 if (!xml.includes('resizeableActivity')) xml = xml.replace(/<application\b/, '<application android:resizeableActivity="true"');
@@ -37,42 +49,10 @@ const find = (dir) => {
 const act = find('src-tauri/gen/android/app/src/main/java');
 if (!act) { console.error('MainActivity.kt not found'); process.exit(1); }
 const pkg = /^package\s+([\w.]+)/m.exec(readFileSync(act, 'utf8'))[1];
-writeFileSync(act, `package ${pkg}
-
-import android.os.Bundle
-import android.webkit.WebView
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
-
-class MainActivity : TauriActivity() {
-  override fun onCreate(savedInstanceState: Bundle?) {
-    super.onCreate(savedInstanceState)
-    immersive()
-  }
-
-  // The app lays itself out for the screen: ignore the system font size (it made the bars overflow).
-  override fun onWebViewCreate(webView: WebView) {
-    super.onWebViewCreate(webView)
-    webView.settings.textZoom = 100
-  }
-
-  override fun onResume() {
-    super.onResume()
-    immersive()
-  }
-
-  override fun onWindowFocusChanged(hasFocus: Boolean) {
-    super.onWindowFocusChanged(hasFocus)
-    if (hasFocus) immersive()
-  }
-
-  private fun immersive() {
-    WindowCompat.setDecorFitsSystemWindows(window, false)
-    val c = WindowInsetsControllerCompat(window, window.decorView)
-    c.hide(WindowInsetsCompat.Type.systemBars())
-    c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-  }
-}
-`);
-console.log(`${act}: full-screen immersive mode`);
+const tpl = (name) => readFileSync(`scripts/android/${name}`, 'utf8').replace(/__PKG__/g, pkg);
+writeFileSync(act, tpl('MainActivity.kt'));
+writeFileSync(`${dirname(act)}/UsbAudioBridge.kt`, tpl('UsbAudioBridge.kt'));
+const res = 'src-tauri/gen/android/app/src/main/res/xml';
+mkdirSync(res, { recursive: true });
+writeFileSync(`${res}/usb_audio_filter.xml`, readFileSync('scripts/android/usb_audio_filter.xml', 'utf8'));
+console.log(`${act}: immersive full screen + USB audio bridge; ${res}/usb_audio_filter.xml`);

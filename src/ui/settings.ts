@@ -1,4 +1,6 @@
 // Settings window (Logic: Settings / Preferences, ⌘,): General, Audio, Recording & MIDI, Key Commands, Plug-in Manager, Web Audio Modules.
+import { openUsbPanel } from './usbpanel';
+import { usbInfo } from '../audio/usb';
 import { Commands } from '../commands';
 import { KeyMap, eventCombo, prettyCombo } from '../keycommands';
 import { generalPrefs, saveGeneralPrefs, GENERAL_DEFAULTS } from '../general-prefs';
@@ -126,6 +128,8 @@ export class SettingsWindow {
             h('button', { class: 'tool-btn', onClick: async () => { await this.cmd.detectInputs(); this.render(); } }, 'Detect Inputs')),
             'A multi-channel audio interface gives every input and output here: choose a track\'s input and output on its channel strip, and arm several tracks to record them at once. Phones and tablets usually offer 1–2 inputs and 2 outputs.');
         })(),
+        this.row('USB Mixer', h('button', { class: 'tool-btn', onClick: () => openUsbPanel(this.cmd) }, usbInfo() ? `${usbInfo()!.product} · ${usbInfo()!.inputs} in` : 'Connect / Show Channels'),
+          'Android: a digital mixer on USB (XR18, X32, Wing and other class-compliant mixers) records with all of its channels through the app\'s own USB driver.'),
         this.needsRestart ? h('div', { class: 'set-note' }, 'Sample rate and buffer changes take effect after restarting the audio engine. ',
           h('button', { class: 'tool-btn', onClick: async () => { await this.cmd.autosave?.save(); location.reload(); } }, 'Restart Now')) : null),
       this.section('Sound Library',

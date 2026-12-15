@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Open Ozmix Studio when a USB audio device (any class-compliant mixer or interface) is plugged in. -->
+<resources>
+    <usb-device class="1" />
+</resources>

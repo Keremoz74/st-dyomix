@@ -1,4 +1,6 @@
 // Control bar, Inspector, Mixer and the floating Tool menu.
+import { openUsbPanel } from './usbpanel';
+import { usbInfo, usbAvailable } from '../audio/usb';
 import { TOOLS } from '../model';
 import { Commands } from '../commands';
 import { h, icon, iconBtn, openMenu, inlineEdit, MenuItem, swallowGesture } from './dom';
@@ -174,6 +176,7 @@ export class Mixer {
         h('button', { class: 'tool-btn', title: 'New Aux channel', onClick: this.cmd.newAux }, '+ Aux'),
         (() => { const f = this.cmd.store.project.format ?? 'stereo'; const b: HTMLButtonElement = h('button', { class: 'tool-btn' + (f !== 'stereo' ? ' on' : ''), title: 'Mix format: Stereo, 5.1 or 7.1 surround', 'aria-haspopup': 'menu', onClick: () => openMenu(b, (['stereo', '5.1', '7.1'] as const).map(x => [x === 'stereo' ? 'Stereo' : `${x} Surround`, '', () => this.cmd.setFormat(x), f === x] as MenuItem)) }, f === 'stereo' ? 'Stereo' : `${f} Surround`); return b; })(),
         h('span', { class: 'fw-hint' }, `I/O: ${this.cmd.engine.inputChannels} in · ${this.cmd.engine.outputChannels} out`),
+        usbAvailable() ? h('button', { class: 'tool-btn' + (usbInfo() ? ' on' : ''), title: 'USB mixer: every input channel', onClick: () => openUsbPanel(this.cmd) }, usbInfo() ? `USB ${usbInfo()!.inputs} in` : 'USB Mixer') : null,
         h('span', { class: 'grow' }),
         h('button', { class: 'tool-btn', 'aria-label': 'Close Mixer', title: 'Close (X)', onClick: this.cmd.toggleMixer }, '×')),
       h('div', { class: 'mixer-strips' }, tracks.map(s => s.el), auxes.length ? [h('div', { class: 'mixer-sep' }), auxes.map(s => s.el)] : null, h('div', { class: 'mixer-sep' }), master.el));

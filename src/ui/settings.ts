@@ -120,6 +120,12 @@ export class SettingsWindow {
         this.row('Sample rate', this.select(a.sampleRate, [[0, `Device default (${ctx.sampleRate} Hz)`], [44100, '44.1 kHz'], [48000, '48 kHz'], [88200, '88.2 kHz'], [96000, '96 kHz']], v => restart({ sampleRate: v }), 'Sample rate')),
         this.row('Buffer / latency', this.select(String(a.latency), [['interactive', 'Low (interactive)'], ['balanced', 'Medium (balanced)'], ['playback', 'Large (most stable)']], v => restart({ latency: v as any }), 'Latency'),
           `Current output latency ≈ ${lat.toFixed(1)} ms. Larger buffers avoid crackles with many plug-ins.`),
+        (() => {
+          const eng = this.cmd.engine, info = h('span', { class: 'set-hint' }, `${eng.inputChannels} input${eng.inputChannels === 1 ? '' : 's'}${eng.inputLabel ? ` (${eng.inputLabel})` : ''} · ${eng.outputChannels} outputs`);
+          return this.row('Channels', h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } }, info,
+            h('button', { class: 'tool-btn', onClick: async () => { await this.cmd.detectInputs(); this.render(); } }, 'Detect Inputs')),
+            'A multi-channel audio interface gives every input and output here: choose a track\'s input and output on its channel strip, and arm several tracks to record them at once. Phones and tablets usually offer 1–2 inputs and 2 outputs.');
+        })(),
         this.needsRestart ? h('div', { class: 'set-note' }, 'Sample rate and buffer changes take effect after restarting the audio engine. ',
           h('button', { class: 'tool-btn', onClick: async () => { await this.cmd.autosave?.save(); location.reload(); } }, 'Restart Now')) : null),
       this.section('Sound Library',

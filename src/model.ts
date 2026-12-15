@@ -63,7 +63,14 @@ export interface Track {
   /** Freeze file (rendered through native VST3/AU plug-ins); `sig` = what it was rendered from. */
   freeze?: { bufferId: string; sig: string };
   group?: string; // TrackGroup id
+  /** Audio tracks: which input of the audio interface records (0-based channel; stereo = ch and ch+1). */
+  input?: { ch: number; stereo?: boolean };
+  /** Output pair: 0 = Stereo Out (through the master), 1 = Out 3-4, 2 = Out 5-6 … (direct to the interface). */
+  output?: number;
+  /** Surround panner position (x: −1 left … 1 right, y: 1 front … −1 rear) and LFE send (0–1). */
+  spos?: { x: number; y: number; lfe?: number; lfeOnly?: boolean };
 }
+export type MixFormat = 'stereo' | '5.1' | '7.1';
 
 export interface Region {
   id: string;
@@ -104,6 +111,8 @@ export interface Project {
   key?: number; // key signature in fifths (-6..6), for the Score
   demoVersion?: number; // set on the built-in demo song
   groups?: TrackGroup[];
+  /** Mix format of the master bus. */
+  format?: MixFormat;
   arranger?: ArrSection[];
   chords?: ChordEvent[];
   movie?: MovieInfo; // video synced to the timeline (the file itself lives in Store.movieBlob)
@@ -263,10 +272,10 @@ export class Store {
   }
 
   // Undo works on snapshots of tracks + regions (buffers are immutable and shared).
-  private snapshot() { const p = this.project; return JSON.stringify({ t: p.tracks, r: p.regions, tempo: p.tempo, mi: p.masterInserts, ax: p.auxes, te: p.tempoEvents, mk: p.markers, name: p.name, key: p.key ?? 0, mv: p.movie ?? null, g: p.groups ?? [], ar: p.arranger ?? [], ch: p.chords ?? [] }); }
+  private snapshot() { const p = this.project; return JSON.stringify({ t: p.tracks, r: p.regions, tempo: p.tempo, mi: p.masterInserts, ax: p.auxes, te: p.tempoEvents, mk: p.markers, name: p.name, key: p.key ?? 0, mv: p.movie ?? null, g: p.groups ?? [], ar: p.arranger ?? [], ch: p.chords ?? [], fm: p.format ?? 'stereo' }); }
   private restore(s: string) {
     const o = JSON.parse(s);
-    this.project.tracks = o.t; this.project.regions = o.r; this.project.tempo = o.tempo; this.project.masterInserts = o.mi; this.project.auxes = o.ax ?? []; this.project.tempoEvents = o.te ?? []; this.project.markers = o.mk ?? []; if (o.name) this.project.name = o.name; this.project.key = o.key ?? 0; this.project.groups = o.g ?? []; this.project.arranger = o.ar ?? []; this.project.chords = o.ch ?? []; this.project.movie = o.mv && this.movieBlob && o.mv.id === this.movieId ? o.mv : undefined;
+    this.project.tracks = o.t; this.project.regions = o.r; this.project.tempo = o.tempo; this.project.masterInserts = o.mi; this.project.auxes = o.ax ?? []; this.project.tempoEvents = o.te ?? []; this.project.markers = o.mk ?? []; if (o.name) this.project.name = o.name; this.project.key = o.key ?? 0; this.project.groups = o.g ?? []; this.project.arranger = o.ar ?? []; this.project.chords = o.ch ?? []; this.project.format = o.fm ?? 'stereo'; this.project.movie = o.mv && this.movieBlob && o.mv.id === this.movieId ? o.mv : undefined;
     const ids = new Set(this.project.regions.map(r => r.id));
     for (const id of [...this.ui.selectedRegionIds]) if (!ids.has(id)) this.ui.selectedRegionIds.delete(id);
     if (!this.track(this.ui.selectedTrackId)) this.ui.selectedTrackId = this.project.tracks[0]?.id ?? null;

@@ -6,6 +6,9 @@ import { PluginType, PLUGINS, MAX_INSERTS, defaultParams } from './audio/plugins
 import { Engine } from './audio/engine';
 import { toast } from './ui/dom';
 import { zipOne } from './audio/zip';
+import { zipFiles } from './audio/zip';
+import { channelNames, channelsOf, speakerPos } from './audio/surround';
+import { askMultichannel } from './ui/choice';
 import { saveProjectZip, openProjectZip } from './project-io';
 import type { Autosave, RecentEntry } from './autosave';
 import { loadDemo } from './audio/demo';
@@ -116,6 +119,55 @@ export class Commands {
   };
   setCountIn = (bars: number) => { this.ui.countIn = bars; savePrefs(this.ui); this.store.emit('transport'); };
   setLatency = (ms: number) => { if (!isFinite(ms)) return; this.ui.latencyMs = Math.max(-500, Math.min(500, Math.round(ms))); savePrefs(this.ui); toast(`Recording offset: ${this.ui.latencyMs} ms`); };
+  // ---------- multi-channel I/O + surround ----------
+  /** Opens the audio interface to learn how many inputs it has. */
+  detectInputs = async () => {
+    try { await this.engine.getMic(); toast(`${this.engine.inputLabel || 'Audio input'}: ${this.engine.inputChannels} input${this.engine.inputChannels === 1 ? '' : 's'}`); }
+    catch { toast(this.engine.micError()); }
+    this.store.emit('structure');
+  };
+  setTrackInput = (id: string, input: { ch: number; stereo?: boolean }) => {
+    const t = this.store.track(id); if (!t) return;
+    this.edit(() => { t.input = input; });
+    if (t.monitor) this.engine.syncMonitor();
+  };
+  setTrackOutput = (id: string, out: number) => {
+    const t = this.store.track(id); if (!t) return;
+    this.edit(() => { t.output = out || undefined; });
+    if (out > 0 && 2 * out + 1 >= this.engine.outputChannels) toast(`This audio device has ${this.engine.outputChannels} outputs: Out ${2 * out + 1}-${2 * out + 2} plays through the Stereo Out until a bigger interface is connected`);
+  };
+  setFormat = (f: 'stereo' | '5.1' | '7.1') => {
+    this.edit(() => { this.store.project.format = f; });
+    this.store.emit('mix');
+    if (f !== 'stereo') {
+      const n = f === '5.1' ? 6 : 8;
+      toast(this.engine.outputChannels >= n
+        ? `${f} surround: ${n} outputs. Place each track with its surround panner.`
+        : `${f} surround mix. This device has ${this.engine.outputChannels} outputs, so you hear a stereo downmix; bounces are full ${n}-channel WAV files.`);
+      if (this.store.project.masterInserts.some(i => !i.bypass)) toast('Stereo Out plug-ins are bypassed in surround');
+    }
+  };
+  setSurroundPos = (id: string, pos: { x: number; y: number; lfe?: number; lfeOnly?: boolean }) => {
+    const t = this.store.track(id); if (!t) return;
+    t.spos = { x: Math.max(-1, Math.min(1, pos.x)), y: Math.max(-1, Math.min(1, pos.y)), lfe: pos.lfe ?? t.spos?.lfe ?? 0, lfeOnly: pos.lfeOnly ?? t.spos?.lfeOnly };
+    this.store.emit('mix');
+  };
+  exportStems = async () => {
+    if (!this.store.project.regions.length) { toast('Nothing to export yet'); return; }
+    toast('Exporting stems…');
+    const stems = await this.engine.bounceStems((i, n, name) => toast(`Stem ${i + 1} of ${n}: ${name}`));
+    if (!stems.length) { toast('No tracks with regions to export'); return; }
+    const used = new Set<string>();
+    const entries = await Promise.all(stems.map(async (st, i) => {
+      let base = `${String(i + 1).padStart(2, '0')} ${st.name}`.replace(/[\\/:*?"<>|]/g, '_');
+      while (used.has(base)) base += '_';
+      used.add(base);
+      return { name: `${this.fileBase} Stems/${base}.wav`, data: new Uint8Array(await st.data.arrayBuffer()) };
+    }));
+    const zip = zipFiles(entries);
+    if (await this.offerFile(zip, `${this.fileBase} Stems.zip`)) toast(`${stems.length} stems exported (one WAV per track)`);
+  };
+
   setInputDevice = (id: string | null) => { this.ui.inputDeviceId = id; savePrefs(this.ui); this.engine.syncMonitor(); this.store.emit('transport'); };
 
   /** Logic's "Capture as Recording" (⇧R): turns MIDI you played without recording into a region. */
@@ -924,11 +976,36 @@ export class Commands {
     inp.click();
   };
 
+  /** A multi-channel file as one mono track per channel; in a matching surround project each sits on its speaker. */
+  private importSplit(fileName: string, buf: AudioBuffer, atBeat: number) {
+    const n = buf.numberOfChannels, names = channelNames(n), base = fileName.replace(/\.[^.]+$/, '').slice(0, 18);
+    const fmt = this.store.project.format ?? 'stereo', fits = channelsOf(fmt) === n;
+    const start = this.store.snapBeat(atBeat), length = this.store.beatAfter(start, buf.duration) - start;
+    this.store.checkpoint();
+    const ids = new Set<string>();
+    for (let c = 0; c < n; c++) {
+      const mono = this.engine.ctx.createBuffer(1, buf.length, buf.sampleRate);
+      mono.copyToChannel(buf.getChannelData(c) as Float32Array<ArrayBuffer>, 0);
+      const t = this.store.addTrack(`${base} ${names[c]}`);
+      if (fits) t.spos = speakerPos(fmt, c) ?? undefined;
+      const r: Region = { id: uid('r'), trackId: t.id, bufferId: this.store.addBuffer(mono), name: `${base} ${names[c]}`, start, length, offset: 0, muted: false };
+      this.store.project.regions.push(r); ids.add(r.id);
+    }
+    this.ui.selectedRegionIds = ids;
+    toast(`${n} channels → ${n} tracks${fits ? `, placed on the ${fmt} speakers` : n === 6 || n === 8 ? ` (set the Stereo Out to ${n === 6 ? '5.1' : '7.1'} to place them on speakers)` : ''}`);
+    this.store.emit('structure');
+    return 1;
+  }
+
   importFiles = async (files: File[], atBeat: number, trackId: string | null) => {
     let count = 0;
     for (const f of files) {
       try {
         const buf = await this.engine.decodeFile(f);
+        if (buf.numberOfChannels > 2) {
+          const how = await askMultichannel(f.name, buf.numberOfChannels);
+          if (how === 'split') { count += this.importSplit(f.name, buf, atBeat); trackId = null; continue; }
+        }
         const bid = this.store.addBuffer(buf);
         this.store.checkpoint();
         let t = this.store.track(trackId);

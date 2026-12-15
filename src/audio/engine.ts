@@ -13,6 +13,8 @@ import { wamEffect, createWam, attachInstrument, detachInstrument, instrumentIns
 import { audioPrefs } from './prefs';
 import { setDecodeContext, loadBank } from './gm';
 import { generalPrefs } from '../general-prefs';
+import { channelsOf, downmix, trackGains, CHANNEL_MASK } from './surround';
+import type { MixFormat } from '../model';
 
 interface FxChain {
   pre: GainNode;
@@ -31,6 +33,10 @@ interface Strip extends FxChain {
   aR: AnalyserNode;
   /** URL of the Web Audio Module instrument feeding this channel. */
   wamUrl?: string;
+  /** Surround panner (mono sum → one gain per speaker → N-channel merger), when the mix is surround. */
+  sur?: { mono: GainNode; gains: GainNode[]; merger: ChannelMergerNode; n: number };
+  /** Direct output (Out 3-4 …): stereo split feeding the interface's output channels. */
+  outSplit?: ChannelSplitterNode;
 }
 
 interface Segment { time: number; beat: number }
@@ -66,6 +72,7 @@ export class Engine {
   private recNode: { node: AudioWorkletNode; src: MediaStreamAudioSourceNode; sink: GainNode; ch: Float32Array[][]; t0: number } | null = null;
   private recStartBeat = 0;
   private recTrackId: string | null = null;
+  private recTrackIds: string[] = [];
   private recCycle: { start: number; end: number } | null = null;
   private recPunch: { start: number; end: number } | null = null;
   private recCtxStart = 0;
@@ -74,7 +81,20 @@ export class Engine {
   capture: { trackId: string; p: number; b: number; l: number; v: number; open: boolean }[] = [];
   private mics = new Map<string, MediaStream>();
   private monSrc: MediaStreamAudioSourceNode | null = null;
-  private monGains = new Map<string, GainNode>();
+  private monGains = new Map<string, AudioNode & { sig?: string }>();
+  private monSplit: ChannelSplitterNode | null = null;
+  /** Inputs the current audio interface offers (known once the input has been opened). */
+  inputChannels = 2;
+  inputLabel = '';
+  // output stage: master (2, 6 or 8 channels) and direct outputs → one merger → the device
+  private outMerger: ChannelMergerNode | null = null;
+  private outSig = '';
+  private format: MixFormat = 'stereo';
+  private masterTap: AudioNode[] = [];
+  /** Output channels the device accepts (2 on most phones / tablets; more with an audio interface). */
+  get outputChannels() { return Math.max(2, this.ctx.destination.maxChannelCount || 2); }
+  /** Surround mix monitored as a stereo downmix because the device has fewer outputs. */
+  downmixed = false;
 
   constructor(private store: Store) {
     const AC: typeof AudioContext = (window as any).AudioContext || (window as any).webkitAudioContext;
@@ -86,12 +106,9 @@ export class Engine {
     setDecodeContext(this.ctx);
     this.master = this.ctx.createGain();
     this.masterChain = { pre: this.ctx.createGain(), fx: new Map(), sig: '?' };
-    const split = this.ctx.createChannelSplitter(2);
     this.masterAL = this.ctx.createAnalyser(); this.masterAR = this.ctx.createAnalyser();
     this.masterAL.fftSize = this.masterAR.fftSize = 1024;
-    this.master.connect(this.ctx.destination);
-    this.master.connect(split);
-    split.connect(this.masterAL, 0); split.connect(this.masterAR, 1);
+    this.configureOutput();
     store.on(k => {
       if (k === 'mix' || k === 'structure') this.syncMix();
       if (k === 'fx') this.syncFx();
@@ -129,7 +146,38 @@ export class Engine {
     return s;
   }
 
+  /** Builds the output stage for the mix format and the direct outputs in use. */
+  private configureOutput() {
+    const p = this.store.project, fmt: MixFormat = p.format ?? 'stereo', N = channelsOf(fmt);
+    const maxPair = Math.max(0, ...this.store.channels().map(t => t.output ?? 0));
+    const dev = this.outputChannels, M = Math.min(dev, Math.max(N, 2 * (maxPair + 1)));
+    const sig = `${fmt}|${M}`;
+    if (sig === this.outSig) return;
+    this.outSig = sig;
+    const ctx = this.ctx, dst = ctx.destination;
+    try { dst.channelCount = M; dst.channelCountMode = 'explicit'; dst.channelInterpretation = M > 2 ? 'discrete' : 'speakers'; } catch { /* fixed by the device */ }
+    this.outMerger?.disconnect();
+    const merger = ctx.createChannelMerger(M); merger.connect(dst); this.outMerger = merger;
+    // master bus and its chain carry the format's channels
+    for (const n of [this.master, this.masterChain.pre]) { n.channelCount = N; n.channelCountMode = 'explicit'; n.channelInterpretation = N > 2 ? 'discrete' : 'speakers'; }
+    this.master.disconnect(); this.masterTap.forEach(n => n.disconnect()); this.masterTap = [];
+    const meterSplit = ctx.createChannelSplitter(2); meterSplit.connect(this.masterAL, 0); meterSplit.connect(this.masterAR, 1);
+    this.masterTap.push(meterSplit);
+    if (N === 2) {
+      const sp = ctx.createChannelSplitter(2); this.master.connect(sp); sp.connect(merger, 0, 0); sp.connect(merger, 1, 1); this.masterTap.push(sp);
+      this.master.connect(meterSplit); this.downmixed = false;
+    } else {
+      const dm = makeDownmix(ctx, fmt); this.master.connect(dm.input); dm.output.connect(meterSplit); this.masterTap.push(dm.input, dm.output);
+      if (M >= N) { const sp = ctx.createChannelSplitter(N); this.master.connect(sp); for (let c = 0; c < N; c++) sp.connect(merger, c, c); this.masterTap.push(sp); this.downmixed = false; }
+      else { const sp = ctx.createChannelSplitter(2); dm.output.connect(sp); sp.connect(merger, 0, 0); sp.connect(merger, 1, 1); this.masterTap.push(sp); this.downmixed = true; }
+    }
+    if (fmt !== this.format) { this.format = fmt; this.masterChain.sig = '?'; }
+    // every channel re-routes (surround panners / direct outputs follow the new stage)
+    for (const st of this.strips.values()) st.dest = '';
+  }
+
   syncMix() {
+    this.configureOutput();
     const tracks = this.store.channels();
     const now = this.ctx.currentTime;
     for (const t of tracks) {
@@ -137,15 +185,27 @@ export class Engine {
       s.input.gain.setTargetAtTime(dbToGain(t.volume + vcaOffset(this.store, t)), now, 0.01);
       s.pan.pan.setTargetAtTime(t.pan, now, 0.01);
       s.muteGain.gain.setTargetAtTime(audibleBySolo(this.store, t) ? 1 : 0, now, 0.005);
-      // Track Stack routing: children feed their stack's channel instead of the master.
+      // routing: Track Stack children feed their stack; direct outputs go to the interface; else the master
       const parent = t.parent ? this.store.track(t.parent) : undefined;
-      const dest = parent?.kind === 'folder' ? parent.id : 'master';
+      const M = this.outMerger?.numberOfInputs ?? 2, out = t.output ?? 0, N = channelsOf(this.format);
+      const dest = parent?.kind === 'folder' ? `f:${parent.id}` : out > 0 && 2 * out + 1 < M ? `o:${out}` : N > 2 ? 'sur' : 'master';
       if (dest !== s.dest) {
-        s.pan.disconnect();
-        s.pan.connect(dest === 'master' ? this.masterChain.pre : this.strip(parent!).pre);
+        s.pan.disconnect(); s.outSplit?.disconnect(); s.outSplit = undefined;
+        if (s.sur) { try { s.muteGain.disconnect(s.sur.mono); } catch { /* not connected */ } s.sur.merger.disconnect(); s.sur.gains.forEach(g => g.disconnect()); s.sur = undefined; }
+        if (dest.startsWith('f:')) s.pan.connect(this.strip(parent!).pre);
+        else if (dest.startsWith('o:')) { const sp = this.ctx.createChannelSplitter(2); s.pan.connect(sp); sp.connect(this.outMerger!, 0, 2 * out); sp.connect(this.outMerger!, 1, 2 * out + 1); s.outSplit = sp; }
+        else if (dest === 'sur') {
+          const mono = this.ctx.createGain(); mono.channelCount = 1; mono.channelCountMode = 'explicit'; mono.channelInterpretation = 'speakers';
+          const merger = this.ctx.createChannelMerger(N);
+          const gains = Array.from({ length: N }, (_, c) => { const g = this.ctx.createGain(); mono.connect(g); g.connect(merger, 0, c); return g; });
+          s.muteGain.connect(mono); merger.connect(this.masterChain.pre);
+          s.sur = { mono, gains, merger, n: N };
+        }
+        else s.pan.connect(this.masterChain.pre);
         s.pan.connect(s.split);
         s.dest = dest;
       }
+      if (s.sur) trackGains(this.format, t).forEach((v, c) => s.sur!.gains[c]?.gain.setTargetAtTime(v, now, 0.01));
     }
     // post-fader sends -> aux inputs
     for (const t of tracks) {
@@ -176,7 +236,8 @@ export class Engine {
   /** Builds/updates insert chains: pre -> [active plugins] -> dest. Params are pushed every call. */
   syncFx() {
     for (const t of this.store.channels()) { const s = this.strip(t); this.syncChain(s, t.inserts, s.input); }
-    this.syncChain(this.masterChain, this.store.project.masterInserts, this.master);
+    // a surround master runs without inserts (the plug-ins are stereo)
+    this.syncChain(this.masterChain, this.format === 'stereo' ? this.store.project.masterInserts : [], this.master);
   }
 
   /** Set by the Freezer: the freeze file of a track whose freeze is up to date, else null. */
@@ -553,11 +614,22 @@ export class Engine {
     if (!want.length) return null;
     let mic: MediaStream;
     try { mic = await this.getMic(); } catch { for (const t of want) t.monitor = false; this.store.emit('structure'); return this.micError(); }
-    if (!this.monSrc || this.monSrc.mediaStream !== mic) { this.monSrc?.disconnect(); this.monSrc = this.ctx.createMediaStreamSource(mic); this.monGains.forEach(g => g.disconnect()); this.monGains.clear(); }
+    if (!this.monSrc || this.monSrc.mediaStream !== mic) {
+      this.monSrc?.disconnect(); this.monSplit?.disconnect();
+      this.monSrc = this.ctx.createMediaStreamSource(mic);
+      this.monSplit = this.ctx.createChannelSplitter(this.inputChannels); this.monSrc.connect(this.monSplit);
+      this.monGains.forEach(g => g.disconnect()); this.monGains.clear();
+    }
     if (this.ctx.state !== 'running') await this.ctx.resume();
     for (const t of want) {
-      if (this.monGains.has(t.id)) continue;
-      const g = this.ctx.createGain(); this.monSrc.connect(g); g.connect(this.strip(t).pre); this.monGains.set(t.id, g);
+      const [c0, c1] = this.inputChans(t), sig = `${c0},${c1 ?? ''}`;
+      const old = this.monGains.get(t.id);
+      if (old?.sig === sig) continue;
+      old?.disconnect();
+      // the track hears only its own input(s)
+      const m = this.ctx.createChannelMerger(2) as ChannelMergerNode & { sig?: string };
+      this.monSplit!.connect(m, c0, 0); this.monSplit!.connect(m, c1 ?? c0, 1);
+      m.connect(this.strip(t).pre); m.sig = sig; this.monGains.set(t.id, m);
     }
     return null;
   }
@@ -583,9 +655,22 @@ export class Engine {
     if (st && st.getAudioTracks().some(t => t.readyState === 'live')) return st;
     // iOS: let the app record and play at the same time (otherwise the input mutes playback)
     try { const as = (navigator as any).audioSession; if (as) as.type = 'play-and-record'; } catch { /* not iOS */ }
-    st = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: this.store.ui.inputDeviceId ? { exact: this.store.ui.inputDeviceId } : undefined, echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    const base = { deviceId: this.store.ui.inputDeviceId ? { exact: this.store.ui.inputDeviceId } : undefined, echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    // every input of a multi-channel audio interface (asked as "ideal", so 1–2 channel devices still work)
+    try { st = await navigator.mediaDevices.getUserMedia({ audio: { ...base, channelCount: { ideal: 32 } } }); }
+    catch { st = await navigator.mediaDevices.getUserMedia({ audio: base }); }
+    const tr = st.getAudioTracks()[0];
+    this.inputChannels = Math.max(1, tr?.getSettings().channelCount ?? 2);
+    this.inputLabel = tr?.label ?? '';
     this.mics.set(dev, st);
+    this.store.emit('transport');
     return st;
+  }
+  /** The interface channel(s) a track records from (clamped to what the device has). */
+  inputChans(t: Track): [number, number?] {
+    const n = this.inputChannels, i = t.input ?? { ch: 0 };
+    const c = Math.min(Math.max(0, i.ch), n - 1);
+    return i.stereo && c + 1 < n ? [c, c + 1] : [c];
   }
   micError() { return window.self !== window.top ? 'The microphone is blocked in this viewer. Open the standalone file in your browser to record.' : 'Microphone access was blocked. Allow it in your browser and try again.'; }
 
@@ -609,6 +694,9 @@ export class Engine {
     let mic: MediaStream;
     try { mic = await this.getMic(); } catch { return this.micError(); }
     if (!track.armed) { track.armed = true; store.emit('structure'); }
+    // every armed audio track records at once, each from its own input (multi-track recording)
+    const armed = store.project.tracks.filter(t => t.armed && t.kind === 'audio');
+    this.recTrackIds = armed.length ? armed.map(t => t.id) : [track.id];
     this.recTrackId = track.id;
     this.recChunks = [];
     this.recorder = null; this.recNode = null;
@@ -616,7 +704,7 @@ export class Engine {
     if (workletsReady(this.ctx)) {
       // preferred: raw PCM straight from the audio graph, time-stamped on the audio clock
       const src = this.ctx.createMediaStreamSource(mic);
-      const node = new AudioWorkletNode(this.ctx, 'daw-recorder', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+      const node = new AudioWorkletNode(this.ctx, 'daw-recorder', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: this.inputChannels, channelCountMode: 'explicit', channelInterpretation: 'discrete' });
       const sink = this.ctx.createGain(); sink.gain.value = 0;
       src.connect(node); node.connect(sink); sink.connect(this.ctx.destination);
       const rn = { node, src, sink, ch: [] as Float32Array[][], t0: -1 };
@@ -651,34 +739,46 @@ export class Engine {
 
   private async finishRecording() {
     const store = this.store;
-    let buf: AudioBuffer;
     const rn = this.recNode; this.recNode = null;
+    let chans: Float32Array[];
+    let sr = this.ctx.sampleRate;
     if (rn) {
       const frames = rn.ch.reduce((a, c) => a + c[0].length, 0);
       if (!frames) { window.dispatchEvent(new CustomEvent('daw-toast', { detail: 'Nothing was recorded (no input signal).' })); return; }
-      const nch = Math.min(2, rn.ch[0].length);
-      buf = this.ctx.createBuffer(nch, frames, this.ctx.sampleRate);
-      for (let c = 0; c < nch; c++) { const d = buf.getChannelData(c); let o = 0; for (const blk of rn.ch) { d.set(blk[c], o); o += blk[c].length; } }
+      const nch = rn.ch[0].length;
+      chans = Array.from({ length: nch }, (_, c) => { const d = new Float32Array(frames); let o = 0; for (const blk of rn.ch) { d.set(blk[c] ?? blk[0], o); o += blk[0].length; } return d; });
       // the first captured frame is the real start of the file
       if (rn.t0 >= 0) this.recCtxStart = rn.t0;
     } else {
       const blob = new Blob(this.recChunks, { type: this.recorder?.mimeType || 'audio/webm' });
-      try { buf = await this.ctx.decodeAudioData(await blob.arrayBuffer()); }
+      let b: AudioBuffer;
+      try { b = await this.ctx.decodeAudioData(await blob.arrayBuffer()); }
       catch { window.dispatchEvent(new CustomEvent('daw-toast', { detail: 'The recording could not be decoded.' })); return; }
+      chans = Array.from({ length: b.numberOfChannels }, (_, c) => b.getChannelData(c)); sr = b.sampleRate;
+      this.recTrackIds = this.recTrackIds.slice(0, 1);
     }
-    const t = store.track(this.recTrackId);
-    if (!t) return;
+    const len = chans[0].length, dur = len / sr;
     // where the transport start sits in the file: count-in + device latency + the user's compensation
     const auto = (this.ctx.baseLatency || 0) + ((this.ctx as any).outputLatency || 0);
-    const latency = Math.max(0, Math.min(buf.duration * 0.9, (this.playT0 - this.recCtxStart) + auto + store.ui.latencyMs / 1000));
+    const latency = Math.max(0, Math.min(dur * 0.9, (this.playT0 - this.recCtxStart) + auto + store.ui.latencyMs / 1000));
     store.checkpoint();
-    const made = placeRecording(store, t.id, store.addBuffer(buf), buf.duration, latency, this.recStartBeat, this.recCycle, this.recPunch);
-    if (!made) { store.emit('structure'); window.dispatchEvent(new CustomEvent('daw-toast', { detail: 'Nothing was recorded inside the punch range' })); return; }
-    store.ui.selectedRegionIds = new Set([made.id]);
+    const made: Region[] = [];
+    let missed = 0;
+    for (const id of this.recTrackIds) {
+      const t = store.track(id); if (!t) continue;
+      const want = this.inputChans(t).filter(c => c != null) as number[];
+      const use = want.map(c => Math.min(c, chans.length - 1));
+      const buf = this.ctx.createBuffer(use.length, len, sr);
+      use.forEach((c, i) => buf.copyToChannel(chans[c] as Float32Array<ArrayBuffer>, i));
+      const r = placeRecording(store, t.id, store.addBuffer(buf), dur, latency, this.recStartBeat, this.recCycle, this.recPunch);
+      if (r) made.push(r); else missed++;
+    }
+    if (!made.length) { store.emit('structure'); window.dispatchEvent(new CustomEvent('daw-toast', { detail: missed ? 'Nothing was recorded inside the punch range' : 'Nothing was recorded' })); return; }
+    store.ui.selectedRegionIds = new Set(made.map(r => r.id));
     store.emit('structure');
-    if (made.takes && made.takes.length > 1) window.dispatchEvent(new CustomEvent('daw-toast', { detail: `Take folder: ${made.takes.length} takes. Double-click to comp.` }));
+    if (made.length > 1) window.dispatchEvent(new CustomEvent('daw-toast', { detail: `Recorded ${made.length} tracks at once` }));
+    else if (made[0].takes && made[0].takes.length > 1) window.dispatchEvent(new CustomEvent('daw-toast', { detail: `Take folder: ${made[0].takes.length} takes. Double-click to comp.` }));
   }
-
 
   private finishMidiRecording() {
     const rec = this.midiRec!; this.midiRec = null;
@@ -712,7 +812,8 @@ export class Engine {
   }
 
   // ---------- bounce ----------
-  async bounce(): Promise<Blob> {
+  /** Bounces the song (stereo, or every surround channel). `only`: render just that track (a stem), post-fader, without the master's inserts. */
+  async bounce(opts: { only?: string } = {}): Promise<Blob> {
     this.flushFlex();
     await this.loadSampledInstruments();
     await this.beforeBounce();
@@ -724,7 +825,8 @@ export class Engine {
     const fxTail = Math.max(0, ...live.map(i => i.type === 'space' ? i.params.decay * 1.2 : i.type === 'reverb' ? i.params.decay : (i.type === 'delay' || i.type === 'sdelay' || i.type === 'wam') ? 3 : 0));
     const tail = bp.bounceTail + fxTail;
     const len = Math.max(1, Math.ceil((store.secAt(endBeats) + tail) * sr));
-    const off = new OfflineAudioContext(2, len, sr);
+    const fmt: MixFormat = opts.only ? 'stereo' : store.project.format ?? 'stereo', N = channelsOf(fmt);
+    const off = new OfflineAudioContext(N, len, sr);
     // plug-ins that load asynchronously (worklets, Web Audio Modules) must be ready before rendering starts
     await ensureWorklets(off);
     await this.captureWamStates();
@@ -735,7 +837,9 @@ export class Engine {
       try { const w = await createWam(off, i.wam); const node = w.audioNode as AudioNode; preFx.set(i.id, { input: node, output: node, set() {}, dispose() {} }); }
       catch (e) { this.onPluginError(`“${i.wam.name}” was skipped in the bounce: ${(e as Error)?.message ?? e}`); }
     }
-    const master = off.createGain(); master.gain.value = dbToGain(store.project.masterVolume); master.connect(off.destination);
+    const master = off.createGain(); master.gain.value = opts.only ? 1 : dbToGain(store.project.masterVolume);
+    master.channelCount = N; master.channelCountMode = 'explicit'; master.channelInterpretation = N > 2 ? 'discrete' : 'speakers';
+    master.connect(off.destination);
     const fxInst = new Map<string, PluginInstance>();
     const chain = (inserts: Insert[], dest: AudioNode): AudioNode => {
       const head = off.createGain(); let node: AudioNode = head;
@@ -743,15 +847,30 @@ export class Engine {
       node.connect(dest); return head;
     };
     const handles = new Map<string, { g: GainNode; p: StereoPannerNode; sends: Map<string, GainNode> }>();
-    const masterIn = chain(store.project.masterInserts, master);
+    const masterIn = N > 2 || opts.only ? master : chain(store.project.masterInserts, master);
+    const only = opts.only ? store.track(opts.only) : undefined;
     const ins = new Map<string, GainNode>();
     const auxIn = new Map<number, AudioNode>();
     const folderIn = new Map<string, AudioNode>();
     const channel = (t: Track) => {
       const g = off.createGain(); const p = off.createStereoPanner();
-      const audible = audibleBySolo(store, t);
+      // aux stem: every track plays but only into its sends, so the stem holds that bus's return
+      const sendOnly = only?.kind === 'aux' && t.id !== only.id;
+      const audible = only ? (sendOnly ? audibleBySolo(store, t) : (t.id === only.id || (t.kind === 'folder' && only.parent === t.id)) && !t.mute) : audibleBySolo(store, t);
       g.gain.value = audible ? dbToGain(t.volume + vcaOffset(store, t)) : 0; p.pan.value = t.pan;
-      g.connect(p); p.connect((t.parent && folderIn.get(t.parent)) || masterIn);
+      g.connect(p);
+      const parentIn = t.parent ? folderIn.get(t.parent) : undefined;
+      if (sendOnly) { /* feeds its sends only */ }
+      else if (parentIn) p.connect(parentIn);
+      else if ((t.output ?? 0) > 0 && !only) { /* direct output: not part of the main mix */ }
+      else if (N > 2) {
+        // surround panner: mono sum → per-speaker gains
+        const mono = off.createGain(); mono.channelCount = 1; mono.channelCountMode = 'explicit';
+        const mg = off.createChannelMerger(N); g.connect(mono);
+        trackGains(fmt, t).forEach((v, c) => { const sg = off.createGain(); sg.gain.value = v; mono.connect(sg); sg.connect(mg, 0, c); });
+        mg.connect(masterIn);
+      }
+      else p.connect(masterIn);
       handles.set(t.id, { g, p, sends: new Map() });
       return { head: chain(t.inserts, g) as GainNode, post: g };
     };
@@ -840,6 +959,17 @@ export class Engine {
     }
     return encodeWav(out, bp.bounceBits);
   }
+
+  /** Renders every track as its own WAV (stems): post-fader, panned, without sends or the master's inserts. */
+  async bounceStems(onProgress?: (i: number, n: number, name: string) => void): Promise<{ name: string; data: Blob }[]> {
+    const tracks = this.store.channels().filter(t => t.kind !== 'folder' && (t.kind === 'aux' || this.store.project.regions.some(r => r.trackId === t.id && !r.muted)));
+    const out: { name: string; data: Blob }[] = [];
+    for (let i = 0; i < tracks.length; i++) {
+      onProgress?.(i, tracks.length, tracks[i].name);
+      out.push({ name: tracks[i].name, data: await this.bounce({ only: tracks[i].id }) });
+    }
+    return out;
+  }
 }
 
 /** Solo rules: aux channels are solo-safe; a soloed stack lets its children through; a soloed child keeps its stack open. */
@@ -886,14 +1016,22 @@ export function applyEnvelope(p: AudioParam, r: Region, st: Store, when: number,
 export function encodeWav(buf: AudioBuffer, bits: 16 | 24 | 32 = 16): Blob {
   const ch = buf.numberOfChannels, len = buf.length, sr = buf.sampleRate, bps = bits / 8, float = bits === 32;
   const dataLen = len * ch * bps;
-  const data = new DataView(new ArrayBuffer(44 + dataLen));
+  // more than two channels: WAVE_FORMAT_EXTENSIBLE with the speaker mask (5.1 / 7.1), so other DAWs map the channels
+  const ext = ch > 2, fmtLen = ext ? 40 : 16, head = 20 + fmtLen + 8;
+  const data = new DataView(new ArrayBuffer(head + dataLen));
   const w = (o: number, s: string) => { for (let i = 0; i < s.length; i++) data.setUint8(o + i, s.charCodeAt(i)); };
-  w(0, 'RIFF'); data.setUint32(4, 36 + dataLen, true); w(8, 'WAVE'); w(12, 'fmt ');
-  data.setUint32(16, 16, true); data.setUint16(20, float ? 3 : 1, true); data.setUint16(22, ch, true);
+  w(0, 'RIFF'); data.setUint32(4, head - 8 + dataLen, true); w(8, 'WAVE'); w(12, 'fmt ');
+  data.setUint32(16, fmtLen, true); data.setUint16(20, ext ? 0xfffe : float ? 3 : 1, true); data.setUint16(22, ch, true);
   data.setUint32(24, sr, true); data.setUint32(28, sr * ch * bps, true); data.setUint16(32, ch * bps, true); data.setUint16(34, bits, true);
-  w(36, 'data'); data.setUint32(40, dataLen, true);
+  if (ext) {
+    data.setUint16(36, 22, true); data.setUint16(38, bits, true); data.setUint32(40, CHANNEL_MASK[ch] ?? 0, true);
+    // sub-format GUID: PCM (1) or IEEE float (3), then 0000-0010-8000-00aa00389b71
+    const guid = [float ? 3 : 1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+    guid.forEach((b, i) => data.setUint8(44 + i, b));
+  }
+  w(20 + fmtLen, 'data'); data.setUint32(24 + fmtLen, dataLen, true);
   const chans = Array.from({ length: ch }, (_, c) => buf.getChannelData(c));
-  let o = 44;
+  let o = head;
   for (let i = 0; i < len; i++) for (let c = 0; c < ch; c++) {
     const v = Math.max(-1, Math.min(1, chans[c][i]));
     if (float) data.setFloat32(o, v, true);
@@ -957,4 +1095,15 @@ export function clipRegion(store: Store, r: Region, a: number, b: number) {
   else r.offset += store.secs(r.start, s);
   r.length = e - s; r.start = s;
   return true;
+}
+
+/** Surround → stereo downmix network (ITU-R BS.775) for monitoring on two speakers and for meters. */
+export function makeDownmix(ctx: BaseAudioContext, fmt: MixFormat) {
+  const N = channelsOf(fmt), m = downmix(fmt);
+  const input = ctx.createChannelSplitter(N), output = ctx.createChannelMerger(2);
+  m.forEach(([l, r], c) => {
+    if (l) { const g = ctx.createGain(); g.gain.value = l; input.connect(g, c); g.connect(output, 0, 0); }
+    if (r) { const g = ctx.createGain(); g.gain.value = r; input.connect(g, c); g.connect(output, 0, 1); }
+  });
+  return { input, output };
 }

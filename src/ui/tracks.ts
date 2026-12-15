@@ -90,6 +90,8 @@ export class TracksArea {
       ['Demo Song', '', cmd.loadDemoSong],
       ...(cmd.recentList.length ? [['Clear Recent Projects', '', cmd.clearRecent] as MenuItem] : []), '-',
       ['Import Audio File…', K('⇧⌘I'), cmd.importAudio], ['Bounce Project to WAV…', K('⌘B'), cmd.bounce],
+      ['Export Stems (one WAV per track)…', '', cmd.exportStems],
+      { label: 'Mix Format', sub: (['stereo', '5.1', '7.1'] as const).map(f => [f === 'stereo' ? 'Stereo' : `${f} Surround`, '', () => cmd.setFormat(f), (store.project.format ?? 'stereo') === f] as MenuItem) },
     ]);
     const editMenu = menuBtn('Edit', () => [
       ['Undo', K('⌘Z'), cmd.undo], ['Redo', K('⇧⌘Z'), cmd.redo], '-',
@@ -124,6 +126,8 @@ export class TracksArea {
       ['New Track with Duplicate Settings', K('⌘D'), cmd.duplicateTrack],
       ['Bounce in Place', mac ? '⌃B' : K('⌥⌘B'), cmd.bounceInPlace], '-',
       ['Import Audio File…', K('⇧⌘I'), cmd.importAudio], ['Bounce Project to WAV…', K('⌘B'), cmd.bounce],
+      ['Export Stems (one WAV per track)…', '', cmd.exportStems],
+      { label: 'Mix Format', sub: (['stereo', '5.1', '7.1'] as const).map(f => [f === 'stereo' ? 'Stereo' : `${f} Surround`, '', () => cmd.setFormat(f), (store.project.format ?? 'stereo') === f] as MenuItem) },
     ]);
     const viewMenu = menuBtn('View', () => [
       ['Inspector', 'I', cmd.toggleInspector, store.ui.showInspector], ['Mixer', 'X', cmd.toggleMixer, store.ui.showMixer],

@@ -4,6 +4,7 @@ import { Commands } from '../commands';
 import { h, icon, openMenu, MenuItem } from './dom';
 import { MAX_INSERTS } from '../audio/plugins';
 import { fxMenu, instrumentMenu } from './pluginmenu';
+import { inputMenu, inputLabel, outputMenu, outputLabel, surroundPad } from './iomenus';
 
 export interface StripHandle { el: HTMLElement; meter: () => void; refresh: () => void }
 
@@ -133,7 +134,6 @@ export function channelStrip(cmd: Commands, track: Track | null, opts: { selecte
   // send slots (post-fader) — audio/instrument channels only; others keep the space so strips line up
   const sendSlots: HTMLElement[] = [];
   const canSend = !!track && track.kind !== 'aux';
-  const outName = track?.parent ? store.track(track.parent)?.name ?? 'Stack' : track ? 'Stereo Out' : 'Out 1-2';
   const busMenu = (pick: (bus: number) => void, current?: number): MenuItem[] => [
     ...store.project.auxes.map(a => [`Bus ${a.bus} · ${a.name}`, '', () => pick(a.bus!), a.bus === current] as MenuItem),
     ...(current == null ? ['-', ['New Reverb Bus', '', () => cmd.newBusSend(track!.id, 'reverb')], ['New Delay Bus', '', () => cmd.newBusSend(track!.id, 'delay')], ['New Empty Aux', '', () => cmd.newBusSend(track!.id, null)]] as MenuItem[] : []),
@@ -197,30 +197,24 @@ export function channelStrip(cmd: Commands, track: Track | null, opts: { selecte
     g.strokeStyle = e.bypass ? '#6a6d75' : '#6fb6ff'; g.lineWidth = 1.4; g.stroke();
     g.lineTo(w, hh / 2); g.lineTo(0, hh / 2); g.closePath(); g.fillStyle = e.bypass ? '#6a6d7520' : '#4c9aff2a'; g.fill();
   };
+  let surPad: { el: HTMLElement; redraw: () => void } | null = null;
   const el = h('div', { class: 'strip' + (opts.selected ? ' selected' : '') },
     eqCv,
     track?.instrument
       ? (() => { const b: HTMLButtonElement = h('button', { class: 'st-slot st-inst', title: 'Open instrument (right-click to change it)', 'aria-label': `Open instrument on ${track.name}`, onClick: () => cmd.togglePlugin(track.id, 'inst') }, track.instrument.type === 'wam' ? track.instrument.wam?.name ?? 'Plug-in' : track.instrument.preset);
           b.addEventListener('contextmenu', e => { e.preventDefault(); openMenu(b, instrumentMenu(cmd, track.id)); }); return b; })()
       : track && track.kind !== 'aux' && track.kind !== 'folder'
-        ? (() => { const b: HTMLButtonElement = h('button', { class: 'st-slot st-in', 'aria-haspopup': 'menu', title: 'Input', onClick: () => openMenu(b, [
-            { header: 'Input' }, ['Input 1 (microphone / audio interface)', '', () => {}, true], '-',
-            ['Input Monitoring', 'I', () => cmd.toggleTrack('monitor', track.id), !!track.monitor], ['Record Enable', 'R', () => cmd.toggleTrack('armed', track.id), !!track.armed],
-            ['Recording Settings…', '', () => cmd.openSettings('recording')],
-          ]) }, 'Input 1'); return b; })()
-        : h('div', { class: 'st-slot st-in' }, track?.kind === 'aux' ? `Bus ${track.bus}` : track?.kind === 'folder' ? 'Stack' : 'Stereo'),
+        ? (() => { const b: HTMLButtonElement = h('button', { class: 'st-slot st-in', 'aria-haspopup': 'menu', title: 'Input of the audio interface', onClick: () => openMenu(b, inputMenu(cmd, track)) }, inputLabel(cmd, track)); return b; })()
+        : h('div', { class: 'st-slot st-in' }, track?.kind === 'aux' ? `Bus ${track.bus}` : track?.kind === 'folder' ? 'Stack' : (store.project.format ?? 'stereo') === 'stereo' ? 'Stereo' : `${store.project.format} Surround`),
     h('div', { class: 'st-label' }, 'AUDIO FX'),
     slots,
     h('div', { class: 'st-label' }, canSend ? 'SENDS' : ' '),
     sendSlots,
-    (() => { const b: HTMLButtonElement = h('button', { class: 'st-slot st-out' + (track?.parent ? ' st-to-stack' : ''), 'aria-haspopup': 'menu', title: 'Output', onClick: () => openMenu(b, [
-        { header: 'Output' }, [outName, '', () => {}, true],
-        { header: track ? 'To feed a bus (reverb, delay…), use a Send above' : 'The main output of the song' },
-      ]) }, outName); return b; })(),
+    (() => { const b: HTMLButtonElement = h('button', { class: 'st-slot st-out' + (track?.parent ? ' st-to-stack' : '') + ((track?.output ?? 0) > 0 ? ' st-direct' : ''), 'aria-haspopup': 'menu', title: 'Output', onClick: () => openMenu(b, outputMenu(cmd, track)) }, outputLabel(cmd, track)); return b; })(),
     track && track.kind !== 'aux'
       ? (() => { const m = track.autoMode ?? 'off'; const b: HTMLButtonElement = h('button', { class: `st-slot st-auto auto-${m}`, title: 'Automation mode', 'aria-label': `Automation mode: ${m}`, onClick: () => openMenu(b, (['off', 'read', 'touch'] as const).map(x => [x[0].toUpperCase() + x.slice(1), '', () => cmd.setAutoMode(track.id, x), x === m] as MenuItem)) }, m[0].toUpperCase() + m.slice(1)); return b; })()
       : h('div', { class: 'st-slot st-blank' }),
-    panEl ?? h('div', { class: 'st-pan-row' }),
+    track && !track.parent && (store.project.format ?? 'stereo') !== 'stereo' && !(track.output ?? 0) ? (surPad = surroundPad(cmd, track)).el : panEl ?? h('div', { class: 'st-pan-row' }),
     h('div', { class: 'st-vals' }, dbLabel, peakLabel),
     h('div', { class: 'st-body' }, scale, fader, h('div', { class: 'st-meter' }, mL), h('div', { class: 'st-meter' }, mR)),
     track ? h('div', { class: 'st-btns' }, btn('M', 'mute', 'Mute'), btn('S', 'solo', 'Solo'), track.kind !== 'aux' && track.kind !== 'folder' ? btn('R', 'armed', 'Record enable') : null) : h('div', { class: 'st-btns' }),
@@ -242,5 +236,5 @@ export function channelStrip(cmd: Commands, track: Track | null, opts: { selecte
     if (p > peakHold) { peakHold = p; peakLabel.textContent = fmtDb(20 * Math.log10(p)); peakLabel.classList.toggle('clip', p >= 1); }
   };
   peakLabel.addEventListener('click', () => { peakHold = 0; peakLabel.textContent = '-∞'; peakLabel.classList.remove('clip'); });
-  return { el, meter, refresh: () => { placeThumb(); showPan(); } };
+  return { el, meter, refresh: () => { placeThumb(); showPan(); surPad?.redraw(); } };
 }

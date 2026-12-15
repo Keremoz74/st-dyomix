@@ -84,7 +84,7 @@ pub fn usb_stop() -> Result<Value, String> {
     let Some(mut c) = u.cap.take() else { return Err("Not recording".into()) };
     let a = u.input.clone().unwrap_or_default();
     let r = c.stop(u.fd, &a);
-    let frames = c.frames.load(std::sync::atomic::Ordering::Relaxed), errs = c.errors.load(std::sync::atomic::Ordering::Relaxed);
+    let (frames, errs) = (c.frames.load(std::sync::atomic::Ordering::Relaxed), c.errors.load(std::sync::atomic::Ordering::Relaxed));
     note(format!("stopped: {frames} frames, {errs} packet errors{}", r.as_ref().err().map(|e| format!(", {e}")).unwrap_or_default()));
     u.last = Some((c.channels, c.rate, frames, c.mark));
     u.recording = false;

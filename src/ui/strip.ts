@@ -1,4 +1,5 @@
 // Channel strip used by both the Inspector and the Mixer.
+import { isDrumKit } from '../audio/instruments';
 import { Track, dbToFader, faderToDb, fmtDb } from '../model';
 import { Commands } from '../commands';
 import { h, icon, openMenu, MenuItem } from './dom';
@@ -206,7 +207,9 @@ export function channelStrip(cmd: Commands, track: Track | null, opts: { selecte
       : track && track.kind !== 'aux' && track.kind !== 'folder'
         ? (() => { const b: HTMLButtonElement = h('button', { class: 'st-slot st-in', 'aria-haspopup': 'menu', title: 'Input of the audio interface', onClick: () => openMenu(b, inputMenu(cmd, track)) }, inputLabel(cmd, track)); return b; })()
         : h('div', { class: 'st-slot st-in' }, track?.kind === 'aux' ? `Bus ${track.bus}` : track?.kind === 'folder' ? 'Stack' : (store.project.format ?? 'stereo') === 'stereo' ? 'Stereo' : `${store.project.format} Surround`),
-    h('div', { class: 'st-label' }, 'AUDIO FX'),
+    track?.kind === 'inst' && isDrumKit(track.instrument)
+      ? h('div', { class: 'st-label st-kitrow' }, 'AUDIO FX', h('button', { class: 'st-kit' + (track.kit?.on ? ' on' : ''), title: 'Drum Kit: every piece on its own channel with its own compressor', onClick: () => cmd.openKit(track.id) }, 'KIT'))
+      : h('div', { class: 'st-label' }, 'AUDIO FX'),
     slots,
     h('div', { class: 'st-label' }, canSend ? 'SENDS' : ' '),
     sendSlots,

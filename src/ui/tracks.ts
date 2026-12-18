@@ -128,6 +128,7 @@ export class TracksArea {
       ['Import Audio File…', K('⇧⌘I'), cmd.importAudio], ['Bounce Project to WAV…', K('⌘B'), cmd.bounce],
       ['Export Stems (one WAV per track)…', '', cmd.exportStems],
       { label: 'Mix Format', sub: (['stereo', '5.1', '7.1'] as const).map(f => [f === 'stereo' ? 'Stereo' : `${f} Surround`, '', () => cmd.setFormat(f), (store.project.format ?? 'stereo') === f] as MenuItem) },
+      ['Assign Compressors to All Tracks', '', cmd.assignCompressors],
     ]);
     const viewMenu = menuBtn('View', () => [
       ['Inspector', 'I', cmd.toggleInspector, store.ui.showInspector], ['Mixer', 'X', cmd.toggleMixer, store.ui.showMixer],
@@ -283,6 +284,7 @@ export class TracksArea {
       ...(t.kind !== 'aux' && t.kind !== 'folder' ? [[nSel > 1 ? `Group Tracks (${nSel})` : 'Group Tracks…', K('⌘G'), this.cmd.groupSelectedTracks] as MenuItem] : []),
       ...(t.group ? [['Remove from Group', '', () => this.cmd.removeFromGroup(id)] as MenuItem] : []),
       ['Groups & VCA…', '', () => this.cmd.openGroups()],
+      ...(t.kind === 'inst' && isDrumKit(t.instrument) ? ['-' as MenuItem, ['Drum Kit (piece compressors)…', '', () => this.cmd.openKit(id)] as MenuItem] : []),
       '-',
       [t.kind === 'folder' ? 'Delete Stack (keeps its tracks)' : 'Delete Track', '⌘⌫', () => { store.ui.selectedTrackId = id; this.cmd.deleteTrack(); }],
     ]);

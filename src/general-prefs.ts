@@ -12,8 +12,9 @@ export interface GeneralPrefs {
   clickSound: 'beep' | 'wood' | 'hihat';
   followPlayhead: boolean;  // scroll the arrangement with the playhead
   showTooltips: boolean;
+  autoComp: boolean;        // new tracks get a compressor made for their instrument (drum kits: one per piece)
 }
-export const GENERAL_DEFAULTS: GeneralPrefs = { uiScale: 100, accent: '#4c9aff', autosave: true, autosaveDelay: 2.5, undoSteps: 200, newTempo: 120, newSigNum: 4, newKey: 0, clickLevel: 70, clickSound: 'beep', followPlayhead: true, showTooltips: true };
+export const GENERAL_DEFAULTS: GeneralPrefs = { uiScale: 100, accent: '#4c9aff', autosave: true, autosaveDelay: 2.5, undoSteps: 200, newTempo: 120, newSigNum: 4, newKey: 0, clickLevel: 70, clickSound: 'beep', followPlayhead: true, showTooltips: true, autoComp: true };
 
 let cache: GeneralPrefs | null = null;
 export function generalPrefs(): GeneralPrefs {

@@ -5,6 +5,8 @@ import { MORE_PLUGINS, MoreType } from './plugins2';
 import { THIRD_PLUGINS, ThirdType } from './plugins3';
 import { FOURTH_PLUGINS, FourthType } from './plugins4';
 import { PRO_EQ } from './proeq';
+import { COMP_PRESETS } from './comppresets';
+import { workletFx } from './plugins2';
 
 export type PluginType = 'eq' | 'comp' | 'reverb' | 'delay' | 'chorus' | 'drive' | 'limiter' | 'tremolo' | 'autofilter' | MoreType | ThirdType | FourthType | 'peq' | 'wam' | 'native';
 
@@ -94,29 +96,47 @@ const EQ: PluginDef = {
   },
 };
 
+const COMP_MODELS = ['Clean', 'VCA', 'FET', 'Opto', 'Vari-Mu'];
+const COMP_DEFAULTS: Record<string, number> = { threshold: -18, ratio: 4, attack: 10, release: 150, knee: 6, makeup: 0, auto: 0, mix: 100, schpf: 20, detector: 0, model: 1, autorel: 0 };
+/** Pro compressor: five circuit models, peak/RMS detector, side-chain filter, auto release, auto make-up, parallel mix. */
 const COMP: PluginDef = {
-  type: 'comp', name: 'Compressor', short: 'Compressor',
+  type: 'comp', name: 'Pro Compressor', short: 'Compressor', category: 'Dynamics',
   params: [
+    { id: 'model', label: 'Circuit', min: 0, max: 4, def: 1, unit: '', step: 1, options: COMP_MODELS },
     { id: 'threshold', label: 'Threshold', min: -60, max: 0, def: -18, unit: 'dB', step: 0.5 },
-    { id: 'ratio', label: 'Ratio', min: 1, max: 20, def: 4, unit: ':1', log: true, step: 0.1 },
-    { id: 'attack', label: 'Attack', min: 0.1, max: 200, def: 10, unit: 'ms', log: true },
-    { id: 'release', label: 'Release', min: 10, max: 1000, def: 150, unit: 'ms', log: true },
-    { id: 'knee', label: 'Knee', min: 0, max: 40, def: 6, unit: 'dB', step: 0.5 },
-    { id: 'makeup', label: 'Make-Up', min: 0, max: 24, def: 4, unit: 'dB', step: 0.5 },
+    { id: 'ratio', label: 'Ratio', min: 1, max: 30, def: 4, unit: ':1', log: true, step: 0.1 },
+    { id: 'attack', label: 'Attack', min: 0.05, max: 200, def: 10, unit: 'ms', log: true },
+    { id: 'release', label: 'Release', min: 5, max: 2000, def: 150, unit: 'ms', log: true },
+    { id: 'autorel', label: 'Auto Release', min: 0, max: 1, def: 0, unit: 'onoff', step: 1 },
+    { id: 'knee', label: 'Knee', min: 0, max: 30, def: 6, unit: 'dB', step: 0.5 },
+    { id: 'detector', label: 'Detector', min: 0, max: 1, def: 0, unit: '', step: 1, options: ['Peak', 'RMS'] },
+    { id: 'schpf', label: 'SC High-Pass', min: 20, max: 500, def: 20, unit: 'Hz', log: true },
+    { id: 'auto', label: 'Auto Gain', min: 0, max: 1, def: 0, unit: 'onoff', step: 1 },
+    { id: 'makeup', label: 'Make-Up', min: -12, max: 24, def: 0, unit: 'dB', step: 0.5 },
+    { id: 'mix', label: 'Mix', min: 0, max: 100, def: 100, unit: '%' },
   ],
+  presets: COMP_PRESETS,
   create(ctx) {
-    const c = ctx.createDynamicsCompressor();
-    const g = ctx.createGain();
-    c.connect(g);
+    const v = (p: Record<string, number>, k: string) => p[k] ?? COMP_DEFAULTS[k];
+    const inst = workletFx(ctx, 'daw-procomp', p => ({
+      threshold: v(p, 'threshold'), ratio: v(p, 'ratio'), attack: v(p, 'attack'), release: v(p, 'release'), knee: v(p, 'knee'),
+      makeup: v(p, 'makeup'), auto: v(p, 'auto'), mix: v(p, 'mix') / 100, schpf: v(p, 'schpf'), detector: v(p, 'detector'), model: v(p, 'model'), autorel: v(p, 'autorel'),
+    }));
+    if (!inst.pending) return inst;
+    // until the worklet module is in (or where AudioWorklet is missing): the built-in compressor
+    inst.dispose();
+    const input = ctx.createGain(), c = ctx.createDynamicsCompressor(), g = ctx.createGain(), dry = ctx.createGain(), output = ctx.createGain();
+    input.connect(c); c.connect(g); g.connect(output); input.connect(dry); dry.connect(output);
     return {
-      input: c, output: g,
+      input, output, pending: true,
       reduction: () => c.reduction,
       set(p) {
-        ramp(c.threshold, p.threshold, ctx); ramp(c.ratio, p.ratio, ctx); ramp(c.knee, p.knee, ctx);
-        ramp(c.attack, p.attack / 1000, ctx); ramp(c.release, p.release / 1000, ctx);
-        ramp(g.gain, Math.pow(10, p.makeup / 20), ctx);
+        ramp(c.threshold, v(p, 'threshold'), ctx); ramp(c.ratio, Math.min(20, v(p, 'ratio')), ctx); ramp(c.knee, Math.min(40, v(p, 'knee')), ctx);
+        ramp(c.attack, Math.min(1, v(p, 'attack') / 1000), ctx); ramp(c.release, Math.min(1, v(p, 'release') / 1000), ctx);
+        const mix = v(p, 'mix') / 100, auto = v(p, 'auto') >= 0.5 ? Math.max(0, -10 - v(p, 'threshold')) * (1 - 1 / v(p, 'ratio')) * 0.55 : 0;
+        ramp(g.gain, mix * Math.pow(10, (v(p, 'makeup') + auto) / 20), ctx); ramp(dry.gain, 1 - mix, ctx);
       },
-      dispose() { c.disconnect(); g.disconnect(); },
+      dispose() { [input, c, g, dry, output].forEach(n => n.disconnect()); },
     };
   },
 };
@@ -341,12 +361,6 @@ EQ.presets = {
   'Kick Punch': { hpf: 30, lowGain: 4, lowFreq: 70, midGain: -4, midFreq: 350, midQ: 1.5, highGain: 2, highFreq: 4000 },
   'Bright Acoustic': { hpf: 80, lowGain: -1, lowFreq: 150, midGain: 1, midFreq: 2500, midQ: 0.8, highGain: 3, highFreq: 10000 },
   'Low Cut Only': { hpf: 100, lowGain: 0, lowFreq: 120, midGain: 0, midFreq: 1000, midQ: 1, highGain: 0, highFreq: 8000 },
-};
-COMP.presets = {
-  'Vocal Leveler': { threshold: -22, ratio: 3, attack: 8, release: 120, knee: 8, makeup: 5 },
-  'Drum Bus Glue': { threshold: -16, ratio: 2, attack: 30, release: 100, knee: 6, makeup: 3 },
-  'Bass Control': { threshold: -20, ratio: 5, attack: 5, release: 80, knee: 4, makeup: 4 },
-  'Heavy Squash': { threshold: -35, ratio: 12, attack: 1, release: 60, knee: 0, makeup: 12 },
 };
 REVERB.presets = { 'Small Room': { decay: 0.7, predelay: 5, tone: 6000, mix: 18 }, 'Big Hall': { decay: 3.5, predelay: 30, tone: 8000, mix: 30 }, 'Dark Ambience': { decay: 5, predelay: 60, tone: 2500, mix: 35 } };
 for (const d of [...MORE_PLUGINS, ...THIRD_PLUGINS, ...FOURTH_PLUGINS]) d.category = d.category ?? 'Utility';

@@ -696,3 +696,27 @@ button.hdr-icon:hover { filter: brightness(1.3); }
 .usb-badge { background: #2563eb33; color: #93c5fd; border: 1px solid #2563eb66; border-radius: 4px; padding: 1px 6px; font-size: 11px; font-weight: 600; }
 .usb-meters { width: 100%; display: block; border-radius: 6px; cursor: pointer; }
 .usb-log { max-height: 50vh; overflow: auto; font: 11px/1.4 ui-monospace, monospace; background: #111317; color: #cbd5e1; padding: 8px; border-radius: 6px; white-space: pre-wrap; margin: 0; }
+
+/* Drum Kit window (piece channels) */
+.kit-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.kit-title { font-size: 13px; margin-right: 4px; }
+.kit-strips { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; }
+.kit-strip { flex: 1 0 84px; min-width: 84px; display: flex; flex-direction: column; gap: 5px; align-items: stretch; background: linear-gradient(#24262b, #1b1d21); border: 1px solid #ffffff12; border-radius: 8px; padding: 6px; }
+.kit-name { font-weight: 700; font-size: 11px; text-align: center; border-top: 3px solid; padding-top: 4px; white-space: nowrap; }
+.kit-gr { display: flex; align-items: center; gap: 4px; font-size: 9px; color: #9aa0aa; }
+.kit-gr-bar { flex: 1; height: 6px; background: #0c0d0f; border-radius: 3px; overflow: hidden; display: flex; justify-content: flex-end; }
+.kit-gr-fill { height: 100%; width: 0; background: #ff5c5c; transition: width 60ms linear; }
+.kit-gr-t { width: 26px; text-align: right; font-variant-numeric: tabular-nums; color: #ff8a8a; }
+.kit-slots { display: flex; flex-direction: column; gap: 3px; }
+.kit-slots .st-slot { width: 100%; }
+.kit-fwrap { display: flex; gap: 6px; height: 130px; align-items: stretch; justify-content: center; }
+.kit-lv { width: 6px; background: #0c0d0f; border-radius: 3px; display: flex; align-items: flex-end; overflow: hidden; }
+.kit-lv-fill { width: 100%; height: 0; background: linear-gradient(#ffb347, #2bd67b 40%); }
+.kit-lv-fill.hot { background: #ff4d4f; }
+.kit-fader { writing-mode: vertical-lr; direction: rtl; width: 26px; height: 100%; accent-color: var(--accent); }
+.kit-fv { text-align: center; font-size: 10px; color: #c7cad1; font-variant-numeric: tabular-nums; }
+.kit-ms { display: flex; gap: 4px; justify-content: center; }
+.kit-addcomp { font-size: 10px; }
+.st-kitrow { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.st-kit { font-size: 9px; font-weight: 700; padding: 0 5px; border-radius: 3px; border: 1px solid #ffffff30; background: transparent; color: inherit; line-height: 13px; cursor: pointer; }
+.st-kit.on { background: var(--accent); border-color: var(--accent); color: #fff; }

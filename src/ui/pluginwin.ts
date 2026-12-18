@@ -1,7 +1,8 @@
 // Floating plug-in window with knobs, EQ curve and compressor gain-reduction meter.
 import { EqEditor } from './eqeditor';
 import { PluginView, viewKind, KIND_COLOR } from './plugview';
-import { Insert } from '../model';
+import { Insert, parseKitOwner } from '../model';
+import { KIT_NAMES, KIT_COLORS } from '../audio/comppresets';
 import { Commands } from '../commands';
 import { PLUGINS, ParamDef, fmtParam, toNorm, fromNorm, defaultParams } from '../audio/plugins';
 import { pluginPrefs } from '../plugin-prefs';
@@ -9,8 +10,23 @@ import { instrumentMenu, gmLibraryMenu } from './pluginmenu';
 import { bankReady, bankFailed, gmName, onBankState, standIn } from '../audio/gm';
 import { nativeParams, hostingAvailable } from '../audio/native';
 import { toast, inlineEdit } from './dom';
-import { INSTRUMENTS } from '../audio/instruments';
+import { INSTRUMENTS, isDrumKit } from '../audio/instruments';
 import { h, icon, openMenu, MenuItem } from './dom';
+
+/** Factory presets named "Group › Name" go into one submenu per group. */
+export function groupPresets(list: [string, Record<string, number>][], same: (p: Record<string, number>) => boolean, apply: (p: Record<string, number>) => void): MenuItem[] {
+  const out: MenuItem[] = [], groups = new Map<string, MenuItem[]>();
+  for (const [n, p] of list) {
+    const i = n.indexOf(' › ');
+    const item: MenuItem = [i > 0 ? n.slice(i + 3) : n, '', () => apply(p), same(p)];
+    if (i < 0) { out.push(item); continue; }
+    const g = n.slice(0, i);
+    if (!groups.has(g)) { const sub: MenuItem[] = []; groups.set(g, sub); out.push({ label: g, sub }); }
+    groups.get(g)!.push(item);
+  }
+  for (const it of out) if (typeof it === 'object' && 'sub' in it) it.checked = it.sub.some(x => Array.isArray(x) && x[3]);
+  return out;
+}
 
 const ARC = 270; // degrees of knob travel
 
@@ -149,7 +165,7 @@ export class PluginWindow {
     const factory = Object.entries(def.presets ?? {}), user = Object.entries(pluginPrefs.userPresets(ins.type));
     const same = (p: Record<string, number>) => Object.keys(p).every(k => Math.abs((ins.params[k] ?? 0) - p[k]) < 1e-6);
     return [
-      ...(factory.length ? [{ header: 'Factory' } as MenuItem, ...factory.map(([n, p]) => [n, '', () => c.applyPluginPreset(owner, ins.id, p), same(p)] as MenuItem)] : []),
+      ...(factory.length ? [{ header: 'Factory' } as MenuItem, ...groupPresets(factory, same, p => c.applyPluginPreset(owner, ins.id, p))] : []),
       ...(user.length ? ['-' as MenuItem, { header: 'User' } as MenuItem, ...user.map(([n, p]) => [n, '', () => c.applyPluginPreset(owner, ins.id, p), same(p)] as MenuItem),
         { label: 'Delete User Preset', sub: user.map(([n]) => [n, '', () => pluginPrefs.deletePreset(ins.type, n)] as MenuItem) } as MenuItem] : []),
       '-',
@@ -209,8 +225,9 @@ export class PluginWindow {
     // projects saved before a plug-in gained a parameter: fill it with its default
     for (const [k, v] of Object.entries(defaultParams(ins.type))) if (ins.params[k] == null) ins.params[k] = v;
     const { store } = this.cmd;
-    const ownerName = this.owner === 'master' ? 'Stereo Out' : store.track(this.owner)?.name ?? '';
-    const color = this.owner === 'master' ? '#9aa0aa' : store.track(this.owner)?.color ?? '#9aa0aa';
+    const kit = parseKitOwner(this.owner), kt = kit ? store.track(kit.trackId) : undefined;
+    const ownerName = this.owner === 'master' ? 'Stereo Out' : kit ? `${kt?.name ?? 'Drums'} › ${KIT_NAMES[kit.piece]}` : store.track(this.owner)?.name ?? '';
+    const color = this.owner === 'master' ? '#9aa0aa' : kit ? KIT_COLORS[kit.piece] : store.track(this.owner)?.color ?? '#9aa0aa';
     this.canvas = null; this.grFill = null; this.grText = null; this.eqx = null;
     let viz: HTMLElement | null = null;
     let knobArea: HTMLElement;
@@ -295,7 +312,7 @@ export class PluginWindow {
     const def = PLUGINS[ins.type];
     const all = { ...(def.presets ?? {}), ...pluginPrefs.userPresets(ins.type) };
     const hit = Object.entries(all).find(([, p]) => Object.keys(p).every(k => Math.abs((ins.params[k] ?? 0) - p[k]) < 1e-6));
-    if (hit) return hit[0];
+    if (hit) return hit[0].replace(/^.* › /, '');
     return Object.keys(defaultParams(ins.type)).every(k => Math.abs(ins.params[k] - defaultParams(ins.type)[k]) < 1e-6) ? 'Default' : 'Custom';
   }
 
@@ -314,6 +331,7 @@ export class PluginWindow {
       h('span', { class: 'pw-dot', style: { background: t.color } }),
       h('span', { class: 'pw-title' }, `${t.name} · ${def.name}`),
       h('span', { class: 'grow' }), presetBtn,
+      isDrumKit(inst) ? h('button', { class: 'pw-btn' + (t.kit?.on ? ' on' : ''), title: 'Every kit piece on its own channel with its own compressor', onClick: () => this.cmd.openKit(t.id) }, 'Kit Pieces') : null,
       (() => { const b: HTMLButtonElement = h('button', { class: 'pw-btn pw-preset', 'aria-haspopup': 'menu', title: 'Change instrument', onClick: () => openMenu(b, instrumentMenu(this.cmd, t.id)) }, 'Instrument', icon('chevron', 10)); return b; })(),
       h('button', { class: 'pw-btn', title: 'Musical Typing (⌘K)', 'aria-label': 'Show Musical Typing', onClick: () => { if (!store.ui.showKeyboard) this.cmd.toggleKeyboard(); } }, icon('piano', 14)),
       h('button', { class: 'pw-btn', title: 'Close', 'aria-label': 'Close instrument window', onClick: () => this.close() }, '×'));

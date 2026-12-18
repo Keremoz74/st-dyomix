@@ -1,6 +1,8 @@
 // Web Audio engine: per-track channel strips, lookahead scheduler with cycle, metronome, meters, recording, bounce.
+import { KIT_PIECES, pieceOf, KitPiece } from './comppresets';
+import { isDrumKit } from './instruments';
 import { usbInfo, usbRecStart, usbRecMark, usbRecStop, usbReadChannel } from './usb';
-import { Store, Track, Region, Insert, dbToGain } from '../model';
+import { Store, Track, Region, Insert, dbToGain, parseKitOwner } from '../model';
 import { PLUGINS, PluginInstance } from './plugins';
 import { INSTRUMENTS, Voice } from './instruments';
 import { Note, uid, Store as StoreT } from '../model';
@@ -52,6 +54,8 @@ export class Engine {
   private masterAL: AnalyserNode;
   private masterAR: AnalyserNode;
   private strips = new Map<string, Strip>();
+  /** Drum-kit piece channels of each drum track (live). */
+  private kits = new Map<string, Map<KitPiece, FxChain & { out: GainNode; an: AnalyserNode }>>();
   private sources = new Set<AudioScheduledSourceNode>();
   private voices = new Set<Voice>();
   private live = new Map<string, Voice>(); // `${trackId}:${pitch}` -> held voice
@@ -239,8 +243,68 @@ export class Engine {
   /** Builds/updates insert chains: pre -> [active plugins] -> dest. Params are pushed every call. */
   syncFx() {
     for (const t of this.store.channels()) { const s = this.strip(t); this.syncChain(s, t.inserts, s.input); }
+    this.syncKits();
     // a surround master runs without inserts (the plug-ins are stereo)
     this.syncChain(this.masterChain, this.format === 'stereo' ? this.store.project.masterInserts : [], this.master);
+  }
+
+  /** Drum tracks with kit processing: one channel per piece (own plug-ins, level, mute/solo) into the track. */
+  private syncKits() {
+    const now = this.ctx.currentTime;
+    for (const [id, m] of this.kits) {
+      const t = this.store.track(id);
+      if (t && kitActive(t)) continue;
+      for (const ch of m.values()) { ch.fx.forEach(f => f.dispose()); ch.pre.disconnect(); ch.out.disconnect(); }
+      this.kits.delete(id);
+    }
+    for (const t of this.store.project.tracks) {
+      if (!kitActive(t)) continue;
+      let m = this.kits.get(t.id);
+      if (!m) { m = new Map(); this.kits.set(t.id, m); }
+      const s = this.strip(t), pcs = t.kit!.pieces, solo = KIT_PIECES.some(k => pcs[k]?.solo);
+      for (const k of KIT_PIECES) {
+        let ch = m.get(k);
+        if (!ch) {
+          const out = this.ctx.createGain(), an = this.ctx.createAnalyser(); an.fftSize = 512;
+          out.connect(s.pre); out.connect(an);
+          ch = { pre: this.ctx.createGain(), fx: new Map(), sig: '?', out, an }; m.set(k, ch);
+        }
+        const pc = pcs[k];
+        this.syncChain(ch, pc?.inserts ?? [], ch.out);
+        const on = pc ? !pc.mute && (!solo || pc.solo) : !solo;
+        ch.out.gain.setTargetAtTime(on ? dbToGain(pc?.volume ?? 0) : 0, now, 0.01);
+      }
+    }
+  }
+  /** Where a note of a track's instrument goes: its kit piece's channel, or the track. */
+  private noteDest(t: Track, pitch: number): AudioNode {
+    return this.kits.get(t.id)?.get(pieceOf(pitch))?.pre ?? this.strip(t).pre;
+  }
+  /** Peak level of a kit piece (for the Drum Kit window meters). */
+  kitLevel(trackId: string, piece: KitPiece): number {
+    const ch = this.kits.get(trackId)?.get(piece); if (!ch) return 0;
+    ch.an.getFloatTimeDomainData(this.meterBuf.subarray(0, 512) as Float32Array<ArrayBuffer>);
+    let m = 0; for (let i = 0; i < 512; i++) { const v = Math.abs(this.meterBuf[i]); if (v > m) m = v; }
+    return m;
+  }
+  /** Kit piece channels in an offline render (bounce / freeze): note → its piece's chain → dest. */
+  private offlineKit(off: BaseAudioContext, t: Track, dest: AudioNode, chain?: (inserts: Insert[], out: AudioNode) => AudioNode): ((pitch: number) => AudioNode) | null {
+    if (!kitActive(t)) return null;
+    const pcs = t.kit!.pieces, solo = KIT_PIECES.some(k => pcs[k]?.solo), heads = new Map<KitPiece, AudioNode>();
+    for (const k of KIT_PIECES) {
+      const pc = pcs[k], out = off.createGain();
+      out.gain.value = pc ? (!pc.mute && (!solo || pc.solo) ? dbToGain(pc.volume) : 0) : solo ? 0 : 1;
+      out.connect(dest);
+      let head: AudioNode;
+      if (chain) head = chain(pc?.inserts ?? [], out);
+      else {
+        const h0 = off.createGain(); let node: AudioNode = h0;
+        for (const ins of pc?.inserts ?? []) { if (ins.bypass || ins.type === 'wam' || ins.type === 'native') continue; const p = this.makeFx(off, ins); p.set(ins.params); node.connect(p.input); node = p.output; }
+        node.connect(out); head = h0;
+      }
+      heads.set(k, head);
+    }
+    return pitch => heads.get(pieceOf(pitch)) ?? dest;
   }
 
   /** Set by the Freezer: the freeze file of a track whose freeze is up to date, else null. */
@@ -286,13 +350,14 @@ export class Engine {
   }
   private scheduleOffline(off: OfflineAudioContext, regs: Region[], t: Track, dest: AudioNode) {
     const st = this.store;
+    let kitDest: ((p: number) => AudioNode) | undefined;
     for (const r of regs) {
       if (r.kind === 'midi') {
         if (!t.instrument || !r.notes) continue;
-        const def = INSTRUMENTS[t.instrument.type];
+        const def = INSTRUMENTS[t.instrument.type], kd = kitDest ??= this.offlineKit(off, t, dest) ?? (() => dest);
         for (const n of r.notes) {
           if (n.s < 0 || n.s >= r.length) continue;
-          def.play(off, dest, t.instrument.params, n.p, n.v, st.secAt(r.start + n.s), Math.max(0.02, st.secs(r.start + n.s, r.start + Math.min(n.s + n.l, r.length))), this.sampleOf(t));
+          def.play(off, kd(n.p), t.instrument.params, n.p, n.v, st.secAt(r.start + n.s), Math.max(0.02, st.secs(r.start + n.s, r.start + Math.min(n.s + n.l, r.length))), this.sampleOf(t));
         }
         continue;
       }
@@ -324,7 +389,7 @@ export class Engine {
 
   /** Worklet-based plug-ins created before their module loaded are rebuilt once it is ready. */
   private rebuildPending() {
-    const chains = [this.masterChain, ...this.strips.values()];
+    const chains: FxChain[] = [this.masterChain, ...this.strips.values(), ...[...this.kits.values()].flatMap(m => [...m.values()])];
     for (const ch of chains) for (const [id, inst] of ch.fx) if (inst.pending) { inst.dispose(); ch.fx.delete(id); ch.sig = '?'; }
     this.syncFx();
   }
@@ -396,6 +461,8 @@ export class Engine {
   /** A track's channel input (where its instrument / audio enters): used by instrument displays. */
   trackInput(id: string): AudioNode | undefined { return this.strips.get(id)?.input; }
   plugin(owner: string | 'master', insertId: string): PluginInstance | undefined {
+    const k = parseKitOwner(owner);
+    if (k) return this.kits.get(k.trackId)?.get(k.piece)?.fx.get(insertId);
     return owner === 'master' ? this.masterChain.fx.get(insertId) : this.strips.get(owner)?.fx.get(insertId);
   }
 
@@ -518,7 +585,7 @@ export class Engine {
           const end = Math.min(abs + n.l, rEnd, passEnd);
           const when = timeOf(abs);
           if (when < this.ctx.currentTime - 0.01) continue;
-          const v = def.play(this.ctx, this.strip(t).pre, t.instrument.params, n.p, n.v, Math.max(when, this.ctx.currentTime), Math.max(0.02, st.secs(abs, end)), this.sampleOf(t));
+          const v = def.play(this.ctx, this.noteDest(t, n.p), t.instrument.params, n.p, n.v, Math.max(when, this.ctx.currentTime), Math.max(0.02, st.secs(abs, end)), this.sampleOf(t));
           this.trackVoice(v);
         }
         continue;
@@ -582,7 +649,7 @@ export class Engine {
     if (!t?.instrument) return;
     if (this.ctx.state !== 'running') this.ctx.resume();
     this.noteOff(trackId, pitch);
-    const v = INSTRUMENTS[t.instrument.type].play(this.ctx, this.strip(t).pre, t.instrument.params, pitch, vel, this.ctx.currentTime + 0.005, undefined, this.sampleOf(t));
+    const v = INSTRUMENTS[t.instrument.type].play(this.ctx, this.noteDest(t, pitch), t.instrument.params, pitch, vel, this.ctx.currentTime + 0.005, undefined, this.sampleOf(t));
     this.live.set(`${trackId}:${pitch}`, v);
     if (this.playing && !this.store.ui.recording) this.capture.push({ trackId, p: pitch, b: this.currentBeat(), l: 0.1, v: vel, open: true });
     if (this.midiRec && this.midiRec.trackId === trackId && this.store.ui.recording) {
@@ -607,7 +674,7 @@ export class Engine {
     const t = this.store.track(trackId);
     if (!t?.instrument) return;
     if (this.ctx.state !== 'running') this.ctx.resume();
-    INSTRUMENTS[t.instrument.type].play(this.ctx, this.strip(t).pre, t.instrument.params, pitch, vel, this.ctx.currentTime + 0.005, secs, this.sampleOf(t));
+    INSTRUMENTS[t.instrument.type].play(this.ctx, this.noteDest(t, pitch), t.instrument.params, pitch, vel, this.ctx.currentTime + 0.005, secs, this.sampleOf(t));
   }
 
   // ---------- input monitoring ----------
@@ -941,6 +1008,7 @@ export class Engine {
       try { await attachInstrument(off, g, ref, () => {}); } catch (e) { this.onPluginError(`“${ref.name}” was skipped in the bounce: ${(e as Error)?.message ?? e}`); }
     }
     const frozenIds = new Set<string>();
+    const kitDests = new Map<string, (p: number) => AudioNode>();
     for (const t of store.project.tracks) {
       const id = this.frozenBuffer(t), buf = id ? store.buffers.get(id) : undefined, post = handles.get(t.id)?.g;
       if (!buf || !post) continue;
@@ -953,10 +1021,12 @@ export class Engine {
         const t = store.track(r.trackId), g = ins.get(r.trackId);
         if (!t?.instrument || !g || r.muted || !r.notes) continue;
         const def = INSTRUMENTS[t.instrument.type];
+        if (!kitDests.has(t.id)) kitDests.set(t.id, this.offlineKit(off, t, g, chain) ?? (() => g));
+        const kd = kitDests.get(t.id)!;
         for (const n of r.notes) {
           if (n.s < 0 || n.s >= r.length) continue;
           const dur = store.secs(r.start + n.s, r.start + Math.min(n.s + n.l, r.length));
-          def.play(off, g, t.instrument.params, n.p, n.v, store.secAt(r.start + n.s), Math.max(0.02, dur), this.sampleOf(t));
+          def.play(off, kd(n.p), t.instrument.params, n.p, n.v, store.secAt(r.start + n.s), Math.max(0.02, dur), this.sampleOf(t));
         }
         continue;
       }
@@ -1161,3 +1231,6 @@ export function makeDownmix(ctx: BaseAudioContext, fmt: MixFormat) {
   });
   return { input, output };
 }
+
+/** Kit processing is on for this drum track. */
+export const kitActive = (t: Track) => !!t.kit?.on && t.kind === 'inst' && isDrumKit(t.instrument);

@@ -1,5 +1,6 @@
 // Core data model: project, tracks, regions, UI state, undo/redo.
 
+import type { KitPiece } from './audio/comppresets';
 import type { PluginType } from './audio/plugins';
 import type { InstrumentState } from './audio/instruments';
 import type { SessionState } from './session';
@@ -40,6 +41,17 @@ export interface CompSeg { s: number; e: number; take: string } // beats, region
 export interface FlexMarker { id: string; src: number; b: number } // source seconds -> region-relative beat
 export interface FlexState { on: boolean; follow: boolean; srcSpb?: number; markers: FlexMarker[] }
 
+/** One piece of a drum kit: its own insert chain (a compressor by default), level, mute and solo. */
+export interface KitChannel { inserts: Insert[]; volume: number; mute?: boolean; solo?: boolean }
+export interface KitState { on: boolean; pieces: Partial<Record<KitPiece, KitChannel>> }
+/** Owner id of a kit piece's insert chain (works with the plug-in window, presets, A/B…). */
+export const kitOwner = (trackId: string, piece: KitPiece) => `kit:${trackId}:${piece}`;
+export function parseKitOwner(owner: string): { trackId: string; piece: KitPiece } | null {
+  if (!owner.startsWith('kit:')) return null;
+  const i = owner.lastIndexOf(':');
+  return { trackId: owner.slice(4, i), piece: owner.slice(i + 1) as KitPiece };
+}
+
 export interface Track {
   id: string;
   kind: TrackKind;
@@ -65,6 +77,8 @@ export interface Track {
   group?: string; // TrackGroup id
   /** Audio tracks: which input of the audio interface records (0-based channel; stereo = ch and ch+1). */
   input?: { ch: number; stereo?: boolean };
+  /** Drum kits: every piece (kick, snare, hi-hat, toms, cymbals…) on its own channel with its own plug-ins. */
+  kit?: KitState;
   /** Output pair: 0 = Stereo Out (through the master), 1 = Out 3-4, 2 = Out 5-6 … (direct to the interface). */
   output?: number;
   /** Surround panner position (x: −1 left … 1 right, y: 1 front … −1 rear) and LFE send (0–1). */
@@ -235,6 +249,8 @@ export class Store {
   get beatsPerBar() { return this.project.sigNum; }
 
   insertsOf(owner: string | 'master'): Insert[] {
+    const k = parseKitOwner(owner);
+    if (k) return this.track(k.trackId)?.kit?.pieces[k.piece]?.inserts ?? [];
     return owner === 'master' ? this.project.masterInserts : this.track(owner)?.inserts ?? [];
   }
   clearHistory() { this.undoStack = []; this.redoStack = []; }

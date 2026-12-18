@@ -1,4 +1,5 @@
 // All user-facing commands live here so buttons, menus and key commands share them.
+import { COMP_PRESETS, compPresetFor, KIT_PIECES, KIT_PRESET, KIT_STYLES, KitPiece } from './audio/comppresets';
 import { Store, Region, Track, ToolId, Insert, uid, cloneRegion, isMidi, ArrSection, ChordEvent } from './model';
 import { isDrumKit } from './audio/instruments';
 import { INSTRUMENTS, InstType, newInstrument } from './audio/instruments';
@@ -829,11 +830,68 @@ export class Commands {
   };
 
   // ----- tracks -----
-  newTrack = () => { this.edit(() => this.store.addTrack()); };
+  newTrack = () => { this.edit(() => { const t = this.store.addTrack(); if (generalPrefs().autoComp) this.compFor(t); }); };
   newInstrumentTrack = (type: InstType = 'synth', preset?: string) => {
     const inst = newInstrument(type, preset);
-    this.edit(() => { const t = this.store.addTrack(type === 'drums' ? 'Electronic Drums' : type === 'sampler' ? 'Sampler' : type === 'epiano' ? 'E-Piano' : type === 'organ' ? 'Organ' : type === 'gm' ? gmName(inst.params.program).replace(' (Acoustic)', '') : inst.preset, true, 'inst', inst); t.armed = false; });
+    this.edit(() => { const t = this.store.addTrack(type === 'drums' ? 'Electronic Drums' : type === 'sampler' ? 'Sampler' : type === 'epiano' ? 'E-Piano' : type === 'organ' ? 'Organ' : type === 'gm' ? gmName(inst.params.program).replace(' (Acoustic)', '') : inst.preset, true, 'inst', inst); t.armed = false; if (generalPrefs().autoComp) this.compFor(t); });
   };
+
+  // ----- compressors made for each instrument / drum kit piece channels -----
+  /** Puts a Pro Compressor with the instrument's preset on a track (after its EQs), or re-tunes the one it has.
+   *  Drum kits also get their piece channels, each with its own compressor. (Inside an edit.) */
+  private compFor(t: Track) {
+    const name = compPresetFor(t), params = { ...defaultParams('comp'), ...COMP_PRESETS[name] };
+    const have = t.inserts.find(i => i.type === 'comp');
+    if (have) have.params = params;
+    else if (t.inserts.length < MAX_INSERTS) {
+      let at = 0; while (at < t.inserts.length && (t.inserts[at].type === 'eq' || t.inserts[at].type === 'peq' || t.inserts[at].type === 'gate')) at++;
+      t.inserts.splice(at, 0, { id: uid('fx'), type: 'comp', bypass: false, params });
+    }
+    if (t.kind === 'inst' && isDrumKit(t.instrument)) this.makeKit(t, true);
+    return name;
+  }
+  private makeKit(t: Track, on: boolean, style = 'Studio (balanced)') {
+    const pcs = t.kit?.pieces ?? {};
+    for (const k of KIT_PIECES) {
+      const pre = KIT_STYLES[style]?.[k] ?? KIT_PRESET[k], params = { ...defaultParams('comp'), ...COMP_PRESETS[pre] };
+      const pc = pcs[k] ??= { inserts: [], volume: 0 };
+      const c = pc.inserts.find(i => i.type === 'comp');
+      if (c) c.params = params; else pc.inserts.unshift({ id: uid('fx'), type: 'comp', bypass: false, params });
+    }
+    t.kit = { on, pieces: pcs };
+  }
+  /** Mix › Assign Compressors to All Tracks. */
+  assignCompressors = () => {
+    let n = 0, kits = 0;
+    this.editFx(() => {
+      for (const t of this.store.channels()) {
+        if (t.kind === 'folder' && !/drum|davul|bateri/i.test(t.name)) continue;
+        this.compFor(t); n++;
+        if (t.kit?.on) kits++;
+      }
+    });
+    toast(`Compressors set on ${n} channel${n === 1 ? '' : 's'}${kits ? `, plus every piece of ${kits} drum kit${kits === 1 ? '' : 's'}` : ''}`);
+  };
+  /** Drum kit piece channels on/off (made with a compressor per piece the first time). */
+  setKitOn = (trackId: string, on: boolean) => {
+    const t = this.store.track(trackId); if (!t) return;
+    this.editFx(() => { if (!t.kit) this.makeKit(t, on); else t.kit.on = on; });
+  };
+  applyKitStyle = (trackId: string, style: string) => {
+    const t = this.store.track(trackId); if (!t) return;
+    this.editFx(() => this.makeKit(t, true, style));
+    toast(`Kit compressors: ${style}`);
+  };
+  /** Live (fader drags): call store.checkpoint() first. */
+  setKitPiece = (trackId: string, piece: KitPiece, patch: Partial<{ volume: number; mute: boolean; solo: boolean }>) => {
+    const t = this.store.track(trackId); if (!t?.kit) return;
+    const pc = t.kit.pieces[piece] ??= { inserts: [], volume: 0 };
+    Object.assign(pc, patch);
+    if (patch.volume != null) pc.volume = Math.max(-60, Math.min(12, Math.round(patch.volume * 10) / 10));
+    this.store.emit('fx');
+  };
+  /** Set by main.ts: opens the Drum Kit window of a track. */
+  openKit: (trackId: string) => void = () => {};
   newTrackMenu = (): [string, string, () => void][] => [
     ['New Audio Track', '⌥⌘A', this.newTrack],
     ['New Software Instrument Track (Grand Piano)', '⌥⌘S', () => this.newInstrumentTrack('gm')],
@@ -857,6 +915,7 @@ export class Commands {
     let region: Region | null = null;
     this.edit(() => {
       const t = this.store.addTrack(name, true, 'inst', inst);
+      if (generalPrefs().autoComp) this.compFor(t);
       region = { id: uid('r'), kind: 'midi', notes: [], trackId: t.id, bufferId: '', name, start: 0, length, offset: 0, muted: false, session: newSession(type) };
       generate(this.store, region);
       this.store.project.regions.push(region);
@@ -900,7 +959,7 @@ export class Commands {
   };
   newPatternTrack = () => {
     let id = '';
-    this.edit(() => { const t = this.store.addTrack('Step Sequencer', true, 'inst', newInstrument('gm', 'Drum Kit (Acoustic)')); t.armed = false; id = t.id; });
+    this.edit(() => { const t = this.store.addTrack('Step Sequencer', true, 'inst', newInstrument('gm', 'Drum Kit (Acoustic)')); t.armed = false; id = t.id; if (generalPrefs().autoComp) this.compFor(t); });
     const bpb = this.store.beatsPerBar;
     this.createPatternRegion(id, Math.floor(this.ui.playhead / bpb) * bpb);
   };

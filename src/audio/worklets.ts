@@ -272,6 +272,82 @@ class PitchCorrect extends AudioWorkletProcessor {
   }
 }
 registerProcessor('daw-pitchcorrect', PitchCorrect);
+
+// Pro compressor: stereo-linked detector (peak / RMS) with a side-chain high-pass, soft knee,
+// attack/release in the gain (dB) domain, auto release (program dependent), five circuit models
+// (Clean, VCA, FET, Opto, Vari-Mu), auto make-up and parallel mix.
+class ProComp extends AudioWorkletProcessor {
+  static get parameterDescriptors() { return [
+    ['threshold', -18], ['ratio', 4], ['attack', 10], ['release', 150], ['knee', 6], ['makeup', 0], ['auto', 0],
+    ['mix', 1], ['schpf', 20], ['detector', 0], ['model', 0], ['autorel', 0],
+  ].map(d => ({ name: d[0], defaultValue: d[1], automationRate: 'k-rate' })); }
+  constructor() {
+    super();
+    this.gr = 0; this.min = 0; this.ms = 0; this.pkT = 0; this.rmsT = 0; this.mem = 0;
+    this.hpF = -1; this.co = [0, 0, 0, 0, 0]; this.z = [[0, 0, 0, 0], [0, 0, 0, 0]];
+    this.port.onmessage = () => { this.port.postMessage(this.min); this.min = this.gr; };
+  }
+  hp(c, x) {
+    const k = this.co, s = this.z[c];
+    const y = k[0] * x + k[1] * s[0] + k[2] * s[1] - k[3] * s[2] - k[4] * s[3];
+    s[1] = s[0]; s[0] = x; s[3] = s[2]; s[2] = y;
+    return y;
+  }
+  process(inputs, outputs, p) {
+    const inp = inputs[0], out = outputs[0];
+    if (!inp || !inp.length) { this.gr = 0; return true; }
+    const n = inp[0].length, sr = sampleRate, L = inp[0], R = inp[1] || inp[0];
+    const th = p.threshold[0], model = Math.round(p.model[0]), ratio = Math.max(1, p.ratio[0]), knee = Math.max(0, p.knee[0]);
+    const aC = Math.exp(-1 / (sr * Math.max(0.02, p.attack[0]) / 1000)), rel = Math.max(5, p.release[0]);
+    const mix = Math.min(1, Math.max(0, p.mix[0])), rms = p.detector[0] >= 0.5, autoRel = p.autorel[0] >= 0.5;
+    let mk = p.makeup[0];
+    if (p.auto[0] >= 0.5) mk += Math.max(0, -10 - th) * (1 - 1 / ratio) * 0.55;
+    const mkG = Math.pow(10, mk / 20);
+    const f = p.schpf[0], hpOn = f > 21;
+    if (hpOn && f !== this.hpF) {
+      const w = 2 * Math.PI * Math.min(f, sr * 0.45) / sr, cs = Math.cos(w), al = Math.sin(w) / (2 * 0.707), a0 = 1 + al;
+      this.co = [(1 + cs) / 2 / a0, -(1 + cs) / a0, (1 + cs) / 2 / a0, -2 * cs / a0, (1 - al) / a0];
+      this.hpF = f;
+    }
+    // circuit colour: how much soft saturation the gain stage adds
+    const drive = [0, 0.12, 0.35, 0.08, 0.22][model] || 0;
+    const rmsC = Math.exp(-1 / (sr * 0.012)), pkRel = Math.exp(-1 / (sr * 0.015)), slowC = Math.exp(-1 / (sr * 0.3)), memC = Math.exp(-1 / (sr * 1.5));
+    for (let i = 0; i < n; i++) {
+      const l = L[i], r = R[i];
+      const dl = hpOn ? this.hp(0, l) : l, dr = hpOn ? this.hp(1, r) : r;
+      const x = Math.max(Math.abs(dl), Math.abs(dr));
+      let lv = x;
+      if (rms) { this.ms = rmsC * this.ms + (1 - rmsC) * x * x; lv = Math.sqrt(this.ms) * 1.414; }
+      const xdb = lv > 1e-6 ? 20 * Math.log10(lv) : -120;
+      let rt = ratio;
+      if (model === 4) rt = 1 + (ratio - 1) * Math.min(1, 0.2 + Math.max(0, xdb - th) / 12); // vari-mu: ratio rises with level
+      const d = xdb - th;
+      let tgt;
+      if (2 * d < -knee) tgt = 0;
+      else if (knee > 0 && 2 * Math.abs(d) <= knee) tgt = (1 / rt - 1) * (d + knee / 2) * (d + knee / 2) / (2 * knee);
+      else tgt = (1 / rt - 1) * d;
+      let rl = rel;
+      if (autoRel) {
+        this.pkT = x > this.pkT ? x : this.pkT * pkRel;
+        this.rmsT = slowC * this.rmsT + (1 - slowC) * x * x;
+        const crest = 20 * Math.log10((this.pkT + 1e-9) / (Math.sqrt(this.rmsT) + 1e-9));
+        rl = rel * Math.min(1.8, Math.max(0.35, 2.2 - crest / 8));
+      }
+      if (model === 3) rl *= 1 + 2.5 * this.mem; // opto: the cell remembers sustained compression
+      const rC = Math.exp(-1 / (sr * rl / 1000));
+      this.gr = tgt < this.gr ? tgt + (this.gr - tgt) * aC : tgt + (this.gr - tgt) * rC;
+      if (model === 3) this.mem = this.mem * memC + (1 - memC) * Math.min(1, -this.gr / 8);
+      if (this.gr < this.min) this.min = this.gr;
+      const g = Math.exp(this.gr * 0.11512925) * mkG;
+      let wl = l * g, wr = r * g;
+      if (drive) { wl = (1 - drive) * wl + drive * Math.tanh(wl); wr = (1 - drive) * wr + drive * Math.tanh(wr); }
+      if (out[0]) out[0][i] = l + (wl - l) * mix;
+      if (out[1]) out[1][i] = r + (wr - r) * mix;
+    }
+    return true;
+  }
+}
+registerProcessor('daw-procomp', ProComp);
 `;
 
 const loaded = new WeakSet<BaseAudioContext>();

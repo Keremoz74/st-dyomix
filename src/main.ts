@@ -1,4 +1,5 @@
 import { Store } from './model';
+import { openKitWindow } from './ui/kitwin';
 import { autoUsb } from './ui/usbpanel';
 import { Engine } from './audio/engine';
 import { loadDemo, isOldDemo } from './audio/demo';
@@ -78,6 +79,7 @@ const keymap = new KeyMap(cmd, {
 });
 const settings = new SettingsWindow(cmd, keymap);
 cmd.openSettings = tab => settings.open(tab);
+cmd.openKit = id => openKitWindow(cmd, id);
 // Android: a digital mixer plugged in over USB connects with all its channels
 autoUsb(cmd);
 applyGeneralPrefs();

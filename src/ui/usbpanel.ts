@@ -85,6 +85,10 @@ export function openUsbPanel(cmd: Commands) {
         `Tablet: ${host.model ?? '?'} · Android SDK ${host.sdk ?? '?'} · USB host: ${host.usbHost === false ? 'NOT SUPPORTED' : host.usbHost ? 'yes' : '?'}`,
         all.length ? `USB devices Android sees (${all.length}):` : 'Android sees NO USB device at all → cable / OTG adapter / port problem (the app cannot see past this point).',
         ...all.map(d => `• ${d.maker} ${d.product} [${d.vid.toString(16).padStart(4, '0')}:${d.pid.toString(16).padStart(4, '0')}] ${d.audio ? 'AUDIO' : 'no audio interface'}${d.perm ? ' · permitted' : ''}\n    ${d.ifaces.join('\n    ')}`),
+        `USB list size: ${host.count ?? '?'}`,
+        'Android audio devices:', ...(host.audio ?? ['?']).map(a => '  ' + a),
+        'USB events since app start:', ...((host.events?.length ? host.events : ['(none)']).map(a => '  ' + a)),
+        '/dev/bus/usb:', ...((host.bus?.length ? host.bus : ['(empty)']).map(a => '  ' + a)),
       ].join('\n');
       body.push(h('div', { class: 'fw-label' }, 'USB Diagnostics'), h('pre', { class: 'usb-log' }, diag));
       body.push(h('div', { style: { display: 'flex', gap: '8px' } },

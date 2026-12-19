@@ -29,8 +29,14 @@ class UsbAudioBridge(private val act: MainActivity) {
   @Volatile private var state = "idle"
   private val permAction = act.packageName + ".USB_PERMISSION"
 
+  private val events = ArrayList<String>()
   private val receiver = object : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
+      @Suppress("DEPRECATION") val ed: UsbDevice? = i.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+      synchronized(events) {
+        events.add(java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date()) + " " + (i.action ?: "").substringAfterLast('.') + " " + (ed?.let { "${it.manufacturerName ?: ""} ${it.productName ?: ""} ${it.deviceName}" } ?: ""))
+        if (events.size > 30) events.removeAt(0)
+      }
       when (i.action) {
         permAction -> {
           val d = dev
@@ -109,6 +115,19 @@ class UsbAudioBridge(private val act: MainActivity) {
     o.put("sdk", Build.VERSION.SDK_INT)
     o.put("model", Build.MANUFACTURER + " " + Build.MODEL)
     o.put("count", mgr.deviceList.size)
+    // what Android's audio system sees (this works even when the USB list is empty)
+    val am = act.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+    val aud = JSONArray()
+    for (d in am.getDevices(android.media.AudioManager.GET_DEVICES_ALL)) {
+      val t = d.type
+      if (t == android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE || t == android.media.AudioDeviceInfo.TYPE_TELEPHONY) continue
+      aud.put("${if (d.isSource) "IN " else "OUT"} type $t ${d.productName} ch ${d.channelCounts.joinToString(",")} idx ${d.channelIndexMasks.joinToString(",") { Integer.toBinaryString(it).length.toString() }} sr ${d.sampleRates.joinToString(",")}")
+    }
+    o.put("audio", aud)
+    synchronized(events) { o.put("events", JSONArray(events)) }
+    val bus = JSONArray()
+    try { java.io.File("/dev/bus/usb").walk().maxDepth(2).forEach { if (it.isFile) bus.put(it.path) } } catch (e: Exception) { bus.put("error: " + e.message) }
+    o.put("bus", bus)
     return o.toString()
   }
 

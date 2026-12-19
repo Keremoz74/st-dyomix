@@ -17,6 +17,12 @@ export interface UsbLevels { running: boolean; frames?: number; errors?: number;
 /** The USB driver exists in this build (Android app). */
 export const usbAvailable = () => !!bridge() && !!T()?.core?.invoke;
 
+export interface UsbAny extends UsbDev { cls: number; audio: boolean; perm: boolean; ifaces: string[] }
+/** Diagnostics: every USB device Android sees. */
+export const usbAllDevices = (): UsbAny[] => { try { return JSON.parse(bridge()?.allDevices?.() ?? '[]'); } catch { return []; } };
+export const usbHostInfo = (): { usbHost?: boolean; sdk?: number; model?: string; count?: number } => { try { return JSON.parse(bridge()?.host?.() ?? '{}'); } catch { return {}; } };
+/** The Kotlin bridge exists (Android app) even if Tauri isn't reachable. */
+export const usbBridge = () => !!bridge();
 export const usbDevices = (): UsbDev[] => { try { return JSON.parse(bridge()?.devices() ?? '[]'); } catch { return []; } };
 
 const state = { info: null as UsbInfo | null, cache: '', listeners: new Set<() => void>(), userClosed: false };

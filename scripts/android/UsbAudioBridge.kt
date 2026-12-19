@@ -76,6 +76,42 @@ class UsbAudioBridge(private val act: MainActivity) {
     return arr.toString()
   }
 
+  /** Diagnostics: every USB device Android sees (any class), with its interface classes and endpoints. */
+  @JavascriptInterface
+  fun allDevices(): String {
+    val arr = JSONArray()
+    for (d in mgr.deviceList.values) {
+      val o = JSONObject()
+      o.put("name", d.deviceName)
+      o.put("product", d.productName ?: "")
+      o.put("maker", d.manufacturerName ?: "")
+      o.put("vid", d.vendorId)
+      o.put("pid", d.productId)
+      o.put("cls", d.deviceClass)
+      o.put("audio", isAudio(d))
+      o.put("perm", mgr.hasPermission(d))
+      val ifs = JSONArray()
+      for (k in 0 until d.interfaceCount) {
+        val f = d.getInterface(k)
+        ifs.put("${f.id}/${f.alternateSetting}: class ${f.interfaceClass}.${f.interfaceSubclass} ep ${f.endpointCount}")
+      }
+      o.put("ifaces", ifs)
+      arr.put(o)
+    }
+    return arr.toString()
+  }
+
+  /** Diagnostics: does this tablet support USB host mode at all. */
+  @JavascriptInterface
+  fun host(): String {
+    val o = JSONObject()
+    o.put("usbHost", act.packageManager.hasSystemFeature("android.hardware.usb.host"))
+    o.put("sdk", Build.VERSION.SDK_INT)
+    o.put("model", Build.MANUFACTURER + " " + Build.MODEL)
+    o.put("count", mgr.deviceList.size)
+    return o.toString()
+  }
+
   /** Opens a device (asks the user for permission the first time). Returns the state. */
   @JavascriptInterface
   fun open(name: String): String {

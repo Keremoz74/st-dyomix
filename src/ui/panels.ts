@@ -48,6 +48,7 @@ export class ControlBar {
       ),
       h('div', { class: 'cb-group' }, this.cycleBtn, this.punchBtn, this.metroBtn, this.recSetBtn,
         h('button', { class: 'cb-btn cb-tap', 'aria-label': 'Tap Tempo', title: 'Tap Tempo (⇧T): tap 3+ times on the beat', onClick: cmd.tapTempo }, 'TAP'),
+        usbAvailable() || /android/i.test(navigator.userAgent) ? h('button', { class: 'cb-btn cb-tap', 'aria-label': 'USB Mixer', title: 'USB Mixer: every input channel of a digital mixer', onClick: () => openUsbPanel(cmd) }, 'USB') : null,
         iconBtn('tuner', 'Tuner (⌥⌘T)', () => cmd.openTuner())),
       h('label', { class: 'cb-master' }, h('span', {}, 'Master'), master),
       h('div', { class: 'cb-group cb-right' },

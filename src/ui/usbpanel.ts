@@ -3,7 +3,7 @@
 import { h } from './dom';
 import { FloatWin } from './floatwin';
 import type { Commands } from '../commands';
-import { usbAvailable, usbDevices, usbConnect, usbDisconnect, usbInfo, usbLevels, usbLog, startMeters, stopMeters, onUsbChange, usbUserClosed } from '../audio/usb';
+import { usbAvailable, usbBridge, usbAllDevices, usbHostInfo, usbDevices, usbConnect, usbDisconnect, usbInfo, usbLevels, usbLog, startMeters, stopMeters, onUsbChange, usbUserClosed } from '../audio/usb';
 
 const win = new FloatWin('USB Mixer', 560);
 let timer = 0, metersOn = false;
@@ -59,14 +59,17 @@ export function openUsbPanel(cmd: Commands) {
     const info = usbInfo();
     const body: HTMLElement[] = [];
     if (!usbAvailable()) {
-      body.push(h('div', { class: 'fw-hint' }, 'USB mixers with all their channels work in the Android app. On a computer, the audio interface\'s driver provides the channels (Settings › Audio › Channels).'));
+      const android = /android/i.test(navigator.userAgent);
+      body.push(h('div', { class: 'fw-hint' }, android
+        ? `The USB driver is not reachable in this app window (bridge: ${usbBridge() ? 'yes' : 'missing'}, Tauri: ${(window as any).__TAURI__?.core ? 'yes' : 'missing'}). Close the app completely and open it again; if this stays, send a screenshot of this window.`
+        : 'USB mixers with all their channels work in the Android app. On a computer, the audio interface\'s driver provides the channels (Settings › Audio › Channels).'));
       win.open(body); return;
     }
     if (!info) {
       const devs = usbDevices();
       body.push(h('div', { class: 'fw-hint' }, devs.length
         ? 'Tap Connect and allow access when Android asks. The app reads the mixer\'s channel count and shows every input.'
-        : 'No USB audio device found. Connect the mixer (Behringer XR18 / X32 / Wing, Midas, Soundcraft, Allen & Heath, PreSonus… any class-compliant USB audio) with a USB OTG cable, and make sure its USB audio is turned on.'));
+        : 'No USB audio device found. X32 / M32: use the USB-B socket of the X-USB card on the BACK of the console (the USB socket on the top panel is only for USB sticks). XR18 / XR16 / XR12: the USB-B socket on the back. Connect through a USB OTG adapter (USB-C or micro-USB to USB-B cable).'));
       for (const d of devs) {
         body.push(h('div', { class: 'fw-row' }, h('span', { class: 'fw-label', style: { flex: '1' } }, `${d.maker ? d.maker + ' ' : ''}${d.product}`),
           h('button', { class: 'pw-btn on', onClick: async (e: Event) => {
@@ -76,8 +79,17 @@ export function openUsbPanel(cmd: Commands) {
             render();
           } }, 'Connect')));
       }
+      // diagnostics: what Android sees on USB
+      const host = usbHostInfo(), all = usbAllDevices();
+      const diag = [
+        `Tablet: ${host.model ?? '?'} · Android SDK ${host.sdk ?? '?'} · USB host: ${host.usbHost === false ? 'NOT SUPPORTED' : host.usbHost ? 'yes' : '?'}`,
+        all.length ? `USB devices Android sees (${all.length}):` : 'Android sees NO USB device at all → cable / OTG adapter / port problem (the app cannot see past this point).',
+        ...all.map(d => `• ${d.maker} ${d.product} [${d.vid.toString(16).padStart(4, '0')}:${d.pid.toString(16).padStart(4, '0')}] ${d.audio ? 'AUDIO' : 'no audio interface'}${d.perm ? ' · permitted' : ''}\n    ${d.ifaces.join('\n    ')}`),
+      ].join('\n');
+      body.push(h('div', { class: 'fw-label' }, 'USB Diagnostics'), h('pre', { class: 'usb-log' }, diag));
       body.push(h('div', { style: { display: 'flex', gap: '8px' } },
         h('button', { class: 'pw-btn', onClick: () => render() }, 'Refresh'),
+        h('button', { class: 'pw-btn', onClick: () => { navigator.clipboard?.writeText(diag).then(() => toast('Diagnostics copied'), () => {}); } }, 'Copy'),
         h('button', { class: 'pw-btn', onClick: () => showLog() }, 'USB Log')));
       win.open(body); return;
     }

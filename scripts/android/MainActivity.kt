@@ -26,6 +26,8 @@ class MainActivity : TauriActivity() {
     val b = UsbAudioBridge(this)
     usb = b
     webView.addJavascriptInterface(b, "OzmixUsb")
+    // the bridge only appears in pages loaded after it was added
+    if (webView.url != null && webView.url != "about:blank") webView.reload()
   }
 
   /** Tells the web view that something changed on the USB side (device plugged in, permission answered, unplugged). */
